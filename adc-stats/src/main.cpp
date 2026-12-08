@@ -117,6 +117,8 @@ static void usage(const char* prog)
                "  -d <frames>   frames discarded at startup before analysis begins\n"
                "                                                       (default: 50000)\n"
                "  -l <Hz>       crossover of DC lowpass / RMS highpass (default: 1)\n"
+               "  -V <volts>    peak input voltage giving 0 dBFS, e.g. 5.6 for a 4 Vrms\n"
+               "                nominal input; also shows DC in mV and RMS in µV\n"
                "  --help        show this help\n"
                "\n"
                "Each channel is split by a 2nd-order Linkwitz-Riley crossover (see -l).\n"
@@ -239,21 +241,34 @@ static const char* channelLabel(size_t ch)
 
 // Prints a heading plus one line per channel. On a terminal the previous block
 // is overwritten in place (cursor moved up), otherwise blocks are appended.
-static void report(const std::vector<ChannelStats>& stats, double fullScale)
+// voltsPeak > 0 adds DC in mV and RMS in µV columns (full scale = voltsPeak).
+static void report(const std::vector<ChannelStats>& stats, double fullScale, double voltsPeak)
 {
   // RMS of a full-scale sine is fullScale / sqrt(2), so add 20*log10(sqrt(2)) = +3.01 dB
   static const double sineRef = 20.0 * std::log10(std::sqrt(2.0));
 
   if (g_isTty && g_blockShown)
     std::printf("\033[%zuA", stats.size() + 1);
-  std::printf("\r%-8s %9s %9s %9s\n", "", "DC", "DC dBFS", "RMS dBFS");
+  std::printf("\r%-8s %9s", "", "DC");
+  if (voltsPeak > 0.0)
+    std::printf(" %11s", "DC mV");
+  std::printf(" %9s %9s", "DC dBFS", "RMS dBFS");
+  if (voltsPeak > 0.0)
+    std::printf(" %12s", "RMS µV");  // 'µ' is 2 bytes in UTF-8: width 12 shows as 11
+  std::printf("\n");
   for (size_t ch = 0; ch < stats.size(); ++ch)
   {
     const double dc    = stats[ch].dc / fullScale;
     const double rms   = std::sqrt(std::max(0.0, stats[ch].meanSq)) / fullScale;
     const double dcDb  = 20.0 * std::log10(std::fabs(dc));  // -inf for exactly 0
     const double rmsDb = 20.0 * std::log10(rms) + sineRef;
-    std::printf("%-8s %9s %9.1f %9.1f\n", channelLabel(ch), engineering(dc).c_str(), dcDb, rmsDb);
+    std::printf("%-8s %9s", channelLabel(ch), engineering(dc).c_str());
+    if (voltsPeak > 0.0)
+      std::printf(" %+11.4f", dc * voltsPeak * 1000.0);
+    std::printf(" %9.1f %9.1f", dcDb, rmsDb);
+    if (voltsPeak > 0.0)
+      std::printf(" %11.3f", rms * voltsPeak * 1e6);  // true RMS voltage, not sine-referenced
+    std::printf("\n");
   }
   std::fflush(stdout);
   g_blockShown = true;
@@ -268,6 +283,7 @@ int main(int argc, char** argv)
   std::string formatName = "S32_LE";
   long        discard    = 50000;
   double      cutoffHz   = 1.0;
+  double      voltsPeak  = 0.0;  // 0 = not given
 
   static const option longOpts[] = {
     { "help", no_argument, nullptr, 'H' },
@@ -275,7 +291,7 @@ int main(int argc, char** argv)
   };
 
   int opt;
-  while ((opt = getopt_long(argc, argv, "h:t:s:f:c:d:l:", longOpts, nullptr)) != -1)
+  while ((opt = getopt_long(argc, argv, "h:t:s:f:c:d:l:V:", longOpts, nullptr)) != -1)
   {
     switch (opt)
     {
@@ -307,6 +323,13 @@ int main(int argc, char** argv)
         if (!parseLong(optarg, discard) || discard < 0)
         {
           std::fprintf(stderr, "invalid discard count: %s\n", optarg);
+          return 1;
+        }
+        break;
+      case 'V':
+        if (!parseDouble(optarg, voltsPeak) || !(voltsPeak > 0.0))
+        {
+          std::fprintf(stderr, "invalid peak voltage: %s\n", optarg);
           return 1;
         }
         break;
@@ -454,13 +477,13 @@ int main(int argc, char** argv)
     if (framesSinceReport >= reportFrames)
     {
       framesSinceReport = 0;
-      report(stats, fullScale);
+      report(stats, fullScale, voltsPeak);
     }
   }
 
   if (g_stop && totalFrames)
   {
-    report(stats, fullScale);
+    report(stats, fullScale, voltsPeak);
   }
 
   snd_pcm_close(pcm);

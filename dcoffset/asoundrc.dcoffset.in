@@ -1,0 +1,63 @@
+# ALSA config for the dcoffset plugin. Append to ~/.asoundrc (or include it:
+#   </path/to/asoundrc.dcoffset>
+# ) and restart the application (REW).
+
+# Where to find the plugin (not needed if it lives in ALSA's own plugin dir)
+pcm_type.dcoffset {
+    lib "@DCOFFSET_PLUGIN_DIR@/libasound_module_pcm_dcoffset.so"
+}
+
+# Playback device "dcoffset_to_default": any format/rate in -> float -> +offset -> slave
+pcm.dcoffset_to_default {
+    type plug
+    slave.pcm {
+        type dcoffset
+        name "default"          # shared-memory block, dcoffset-ctl -n <name>
+        slave.pcm "plug:pulse"  # through PipeWire/Pulse to its default output
+    }
+    hint {
+        show on
+        description "Playback with adjustable DC offset (dcoffset-ctl)"
+    }
+}
+
+# Playback device "dcoffset_ess": like "dcoffset_to_default", but straight to the DAC,
+# bypassing PipeWire (no PipeWire volume or processing in the path). Change
+# CARD=ess to your card ("aplay -l" lists them). PipeWire must release the
+# card first:
+#   pactl set-card-profile alsa_card.platform-ess-sound off
+# and to give it back:
+#   pactl set-card-profile alsa_card.platform-ess-sound output:stereo-fallback
+pcm.dcoffset_ess {
+    type plug
+    slave.pcm {
+        type dcoffset
+        name "default"                     # same offset as "dcoffset_to_default"
+        slave.pcm "plughw:CARD=ess,DEV=0"
+    }
+    hint {
+        show on
+        description "DC offset, direct to ess DAC (bypasses PipeWire)"
+    }
+}
+
+# Optional: make it the default playback device (capture stays on pulse), for
+# applications that only offer "default". Put this in its own file, e.g.
+# ~/.asoundrc.dcoffset-default:
+#
+#   pcm.!default {
+#       type asym
+#       playback.pcm "dcoffset_to_default"
+#       capture.pcm "pulse"
+#   }
+#
+# and load it with the hook below. A plain pcm.!default here would not work
+# when PipeWire/Pulse is running: its config (/etc/alsa/conf.d/99-pulse.conf)
+# sets the default from a hook that runs after ~/.asoundrc.
+#@hooks [
+#    {
+#        func load
+#        files [ "~/.asoundrc.dcoffset-default" ]
+#        errors false
+#    }
+#]

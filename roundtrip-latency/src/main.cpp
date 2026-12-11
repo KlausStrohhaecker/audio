@@ -81,6 +81,10 @@ static void usage(const char* prog)
                "                or 4 periods, smallest buffer first; -b is the largest\n"
                "                buffer tried; -n defaults to 10 and -m to 20 here)\n"
                "  -t <trials>   optimize: trials a setting must pass in a row (default: 3)\n"
+               "  -W <seconds>  probe: run the duplex loop with silence and poll both ALSA\n"
+               "                pointers as fast as possible (keeps one CPU core busy);\n"
+               "                reports how many frames each pointer update delivers\n"
+               "                (capture) or consumes (playback) and how often updates come\n"
                "  --help        show this help\n"
                "\n"
                "Wire the codec's analog output to its analog input. The noise burst is played\n"
@@ -258,7 +262,7 @@ struct Setup
   snd_pcm_t*           play   = nullptr;
   unsigned int         nch    = 2;
   unsigned int         rate   = 48000;
-  snd_pcm_uframes_t    period = 512, playBuffer = 4096, capBuffer = 4096;
+  snd_pcm_uframes_t    period = 512, playPeriod = 512, playBuffer = 4096, capBuffer = 4096;
   bool                 linked  = false;
   size_t               prefill = 0;  // playback queue depth after each write (= buffer size)
   size_t               lead    = 0;  // silent frames in a window before the burst is written
@@ -340,6 +344,47 @@ static bool writeAll(Setup& s, const int32_t* data, size_t frames)
   return true;
 }
 
+// Prepares both streams, queues 'prefill' frames of silence for playback and
+// starts both streams (once; see the header comment).
+static bool startStreams(Setup& s, double& triggerOffset)
+{
+  int err;
+  if ((err = snd_pcm_prepare(s.play)) < 0 || (snd_pcm_state(s.cap) != SND_PCM_STATE_PREPARED && (err = snd_pcm_prepare(s.cap)) < 0))
+  {
+    std::fprintf(stderr, "cannot prepare: %s\n", snd_strerror(err));
+    return false;
+  }
+
+  // Queue the silence that sets the playback queue depth.
+  const std::vector<int32_t> silence(s.prefill * s.nch, 0);
+  {
+    snd_pcm_sframes_t w = snd_pcm_writei(s.play, silence.data(), s.prefill);
+    if (w != static_cast<snd_pcm_sframes_t>(s.prefill))
+    {
+      std::fprintf(stderr, "prefill failed: %s\n", w < 0 ? snd_strerror(static_cast<int>(w)) : "short write");
+      return false;
+    }
+  }
+
+  if (s.linked)
+    err = snd_pcm_start(s.play);
+  else if ((err = snd_pcm_start(s.play)) >= 0)
+    err = snd_pcm_start(s.cap);
+  if (err < 0)
+  {
+    std::fprintf(stderr, "cannot start: %s\n", snd_strerror(err));
+    return false;
+  }
+  double tPlay = 0, tCap = 0;
+  if (!triggerTime(s.play, tPlay) || !triggerTime(s.cap, tCap))
+  {
+    std::fprintf(stderr, "cannot read trigger timestamps\n");
+    return false;
+  }
+  triggerOffset = tCap - tPlay;
+  return true;
+}
+
 // Starts both streams once and runs the read-period / write-period loop until
 // all windows are captured. Never restarts the streams: an XRUN ends the
 // series. Returns the number of complete windows; 'ok' is false on an error or
@@ -353,40 +398,9 @@ static size_t run(Setup& s, std::vector<std::vector<int32_t>>& windows, double& 
     return read > s.settle ? std::min(s.runs, (read - s.settle) / s.capLen) : 0;
   };
 
-  int err;
-  if ((err = snd_pcm_prepare(s.play)) < 0 || (snd_pcm_state(s.cap) != SND_PCM_STATE_PREPARED && (err = snd_pcm_prepare(s.cap)) < 0))
-  {
-    std::fprintf(stderr, "cannot prepare: %s\n", snd_strerror(err));
+  if (!startStreams(s, triggerOffset))
     return 0;
-  }
-
-  // Queue the silence that sets the playback queue depth.
   std::vector<int32_t> buf(std::max<size_t>(s.period, s.prefill) * nch, 0);
-  {
-    snd_pcm_sframes_t w = snd_pcm_writei(s.play, buf.data(), s.prefill);
-    if (w != static_cast<snd_pcm_sframes_t>(s.prefill))
-    {
-      std::fprintf(stderr, "prefill failed: %s\n", w < 0 ? snd_strerror(static_cast<int>(w)) : "short write");
-      return 0;
-    }
-  }
-
-  if (s.linked)
-    err = snd_pcm_start(s.play);
-  else if ((err = snd_pcm_start(s.play)) >= 0)
-    err = snd_pcm_start(s.cap);
-  if (err < 0)
-  {
-    std::fprintf(stderr, "cannot start: %s\n", snd_strerror(err));
-    return 0;
-  }
-  double tPlay = 0, tCap = 0;
-  if (!triggerTime(s.play, tPlay) || !triggerTime(s.cap, tCap))
-  {
-    std::fprintf(stderr, "cannot read trigger timestamps\n");
-    return 0;
-  }
-  triggerOffset = tCap - tPlay;
 
   windows.assign(s.runs, std::vector<int32_t>(s.capLen * nch, 0));
   s.burstWrittenAt.assign(s.runs, std::numeric_limits<size_t>::max());
@@ -615,13 +629,72 @@ struct Options
   double levelDb = -12, maxMs = 500;
 };
 
+// Opens and configures both devices and links them if possible. On failure
+// everything opened is closed again.
+static bool openDevices(Setup& s, const char* source, const char* sink, const Options& o, bool verbose)
+{
+  s.nch = static_cast<unsigned int>(o.channels);
+  int err;
+  if ((err = snd_pcm_open(&s.cap, source, SND_PCM_STREAM_CAPTURE, 0)) < 0)
+  {
+    std::fprintf(stderr, "cannot open '%s' for capture: %s\n(arguments: <source> <sink>, capture device first)\n",
+                 source, snd_strerror(err));
+    return false;
+  }
+  if ((err = snd_pcm_open(&s.play, sink, SND_PCM_STREAM_PLAYBACK, 0)) < 0)
+  {
+    std::fprintf(stderr, "cannot open '%s' for playback: %s\n(arguments: <source> <sink>, capture device first)\n",
+                 sink, snd_strerror(err));
+    snd_pcm_close(s.cap);
+    return false;
+  }
+  auto closeBoth = [&]
+  {
+    snd_pcm_close(s.cap);
+    snd_pcm_close(s.play);
+  };
+
+  unsigned int      capRate = static_cast<unsigned int>(o.rate), playRate = capRate;
+  snd_pcm_uframes_t capPeriod = static_cast<snd_pcm_uframes_t>(o.period), capBuffer = static_cast<snd_pcm_uframes_t>(o.buffer);
+  snd_pcm_uframes_t playPeriod = capPeriod, playBuffer = capBuffer;
+  if (!configure(s.cap, source, capRate, s.nch, capPeriod, capBuffer) || !configure(s.play, sink, playRate, s.nch, playPeriod, playBuffer))
+  {
+    closeBoth();
+    return false;
+  }
+  if (capRate != playRate)
+  {
+    std::fprintf(stderr, "rate mismatch: source runs at %u Hz, sink at %u Hz\n", capRate, playRate);
+    closeBoth();
+    return false;
+  }
+  if (verbose && capRate != static_cast<unsigned int>(o.rate))
+    std::fprintf(stderr, "note: requested %ld Hz, devices run at %u Hz\n", o.rate, capRate);
+  s.rate       = capRate;
+  s.period     = capPeriod;
+  s.playPeriod = playPeriod;
+  s.playBuffer = playBuffer;
+  s.capBuffer  = capBuffer;
+
+  s.linked = snd_pcm_link(s.cap, s.play) == 0;
+
+  // Keep the playback buffer full, as a full-duplex application (JACK) does.
+  s.prefill = s.playBuffer;
+  if (verbose && (capPeriod != playPeriod || capBuffer != playBuffer))
+    std::fprintf(stderr, "note: capture got period %lu / buffer %lu, playback %lu / %lu\n",
+                 static_cast<unsigned long>(capPeriod), static_cast<unsigned long>(capBuffer),
+                 static_cast<unsigned long>(playPeriod), static_cast<unsigned long>(playBuffer));
+  return true;
+}
+
 struct Outcome
 {
-  bool                ok           = false;  // no ALSA error, not interrupted
-  size_t              xruns        = 0;      // after the startup phase
-  size_t              startupXruns = 0;      // during the first 0.5 s, ignored
-  size_t              valid        = 0;      // windows without XRUN and with quality >= 20 dB on every input
-  size_t              windows      = 0;      // windows captured
+  bool                ok           = false;         // no ALSA error, not interrupted
+  size_t              xruns        = 0;             // after the startup phase
+  size_t              startupXruns = 0;             // during the first 0.5 s, ignored
+  size_t              overruns = 0, underruns = 0;  // capture / playback, after the startup phase
+  size_t              valid   = 0;                  // windows without XRUN and with quality >= 20 dB on every input
+  size_t              windows = 0;                  // windows captured
   unsigned long       period = 0, buffer = 0;
   double              seconds = 0;      // stream time until the end (or the first XRUN)
   std::vector<double> codecMs, userMs;  // mean per input over the valid windows (NAN if none)
@@ -644,62 +717,18 @@ static Outcome measure(const char* source, const char* sink, const Options& o, b
 {
   Outcome out;
   Setup   s;
-  s.nch        = static_cast<unsigned int>(o.channels);
   s.stopOnXrun = stopOnXrun;
 
-  // --- open and configure both devices -----------------------------------
-  int err;
-  if ((err = snd_pcm_open(&s.cap, source, SND_PCM_STREAM_CAPTURE, 0)) < 0)
-  {
-    std::fprintf(stderr, "cannot open '%s' for capture: %s\n(arguments: <source> <sink>, capture device first)\n",
-                 source, snd_strerror(err));
+  if (!openDevices(s, source, sink, o, verbose))
     return out;
-  }
-  if ((err = snd_pcm_open(&s.play, sink, SND_PCM_STREAM_PLAYBACK, 0)) < 0)
-  {
-    std::fprintf(stderr, "cannot open '%s' for playback: %s\n(arguments: <source> <sink>, capture device first)\n",
-                 sink, snd_strerror(err));
-    snd_pcm_close(s.cap);
-    return out;
-  }
+  out.period    = s.playPeriod;
+  out.buffer    = s.playBuffer;
   auto closeAll = [&]
   {
     stopStreams(s);
     snd_pcm_close(s.cap);
     snd_pcm_close(s.play);
   };
-
-  unsigned int      capRate = static_cast<unsigned int>(o.rate), playRate = capRate;
-  snd_pcm_uframes_t capPeriod = static_cast<snd_pcm_uframes_t>(o.period), capBuffer = static_cast<snd_pcm_uframes_t>(o.buffer);
-  snd_pcm_uframes_t playPeriod = capPeriod, playBuffer = capBuffer;
-  if (!configure(s.cap, source, capRate, s.nch, capPeriod, capBuffer) || !configure(s.play, sink, playRate, s.nch, playPeriod, playBuffer))
-  {
-    closeAll();
-    return out;
-  }
-  if (capRate != playRate)
-  {
-    std::fprintf(stderr, "rate mismatch: source runs at %u Hz, sink at %u Hz\n", capRate, playRate);
-    closeAll();
-    return out;
-  }
-  if (verbose && capRate != static_cast<unsigned int>(o.rate))
-    std::fprintf(stderr, "note: requested %ld Hz, devices run at %u Hz\n", o.rate, capRate);
-  s.rate       = capRate;
-  s.period     = capPeriod;
-  s.playBuffer = playBuffer;
-  s.capBuffer  = capBuffer;
-  out.period   = playPeriod;
-  out.buffer   = playBuffer;
-
-  s.linked = snd_pcm_link(s.cap, s.play) == 0;
-
-  // Keep the playback buffer full, as a full-duplex application (JACK) does.
-  s.prefill = s.playBuffer;
-  if (verbose && (capPeriod != playPeriod || capBuffer != playBuffer))
-    std::fprintf(stderr, "note: capture got period %lu / buffer %lu, playback %lu / %lu\n",
-                 static_cast<unsigned long>(capPeriod), static_cast<unsigned long>(capBuffer),
-                 static_cast<unsigned long>(playPeriod), static_cast<unsigned long>(playBuffer));
 
   // --- stimulus -----------------------------------------------------------
   // Uniform pseudo-random noise from a fixed-seed xorshift generator, so every
@@ -760,6 +789,8 @@ static Outcome measure(const char* source, const char* sink, const Options& o, b
   stopStreams(s);
   out.xruns        = s.xrunsAt.size();
   out.startupXruns = s.startupXruns;
+  out.overruns     = s.overruns;
+  out.underruns    = s.underruns;
   out.windows      = done;
   out.seconds      = static_cast<double>(s.readEnds.empty() ? 0 : s.readEnds.back()) / s.rate;
   if (verbose)
@@ -846,6 +877,184 @@ static Outcome measure(const char* source, const char* sink, const Options& o, b
   return out;
 }
 
+// Statistics of one stream's hardware pointer: how many frames each pointer
+// update moved it, and the time between updates.
+struct PointerStats
+{
+  bool                started = false;
+  size_t              lastPos = 0;
+  double              lastT   = 0;
+  std::vector<size_t> chunks;
+  std::vector<double> intervalsUs;
+
+  void observe(size_t pos, double t, bool record)
+  {
+    if (started && pos != lastPos && record)
+    {
+      chunks.push_back(pos - lastPos);
+      intervalsUs.push_back((t - lastT) * 1e6);
+    }
+    if (!started || pos != lastPos)
+    {
+      lastPos = pos;
+      lastT   = t;
+      started = true;
+    }
+  }
+
+  void print(const char* name, unsigned int rate, snd_pcm_uframes_t buffer) const
+  {
+    if (chunks.empty())
+    {
+      std::printf("%s: no pointer updates recorded\n", name);
+      return;
+    }
+    auto pct = [](std::vector<double> v, double q)
+    {
+      std::sort(v.begin(), v.end());
+      return v[std::min(v.size() - 1, static_cast<size_t>(q * static_cast<double>(v.size())))];
+    };
+    std::vector<double> c(chunks.begin(), chunks.end());
+    std::printf("%s: %zu pointer updates\n", name, chunks.size());
+    std::printf("  frames per update: min %.0f  median %.0f  p99 %.0f  max %.0f   (buffer %lu)\n", pct(c, 0), pct(c, 0.5),
+                pct(c, 0.99), pct(c, 1.0), static_cast<unsigned long>(buffer));
+    std::printf("  time between updates: min %.0f  median %.0f  p99 %.0f  max %.0f us   (%.1f us per frame)\n",
+                pct(intervalsUs, 0), pct(intervalsUs, 0.5), pct(intervalsUs, 0.99), pct(intervalsUs, 1.0), 1e6 / rate);
+
+    // The most frequent update sizes.
+    std::vector<std::pair<size_t, size_t>> hist;  // size, count
+    std::vector<size_t>                    sorted = chunks;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t v : sorted)
+      if (!hist.empty() && hist.back().first == v)
+        ++hist.back().second;
+      else
+        hist.push_back({ v, 1 });
+    std::sort(hist.begin(), hist.end(), [](const auto& a, const auto& b)
+              { return a.second > b.second; });
+    std::printf("  most frequent:");
+    for (size_t i = 0; i < hist.size() && i < 6; ++i)
+      std::printf("  %zu fr %.1f%%", hist[i].first, 100.0 * static_cast<double>(hist[i].second) / static_cast<double>(chunks.size()));
+    std::printf("\n");
+  }
+};
+
+static double nowSeconds()
+{
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<double>(ts.tv_sec) + 1e-9 * static_cast<double>(ts.tv_nsec);
+}
+
+// Probe mode: runs the full-duplex loop with silence for 'seconds' and polls
+// both hardware pointers as fast as possible (one CPU core busy), recording
+// how many frames each pointer update delivers (capture) or consumes
+// (playback) and how often updates happen. A capture update larger than the
+// free buffer space is an overrun, whatever the application does.
+static int probe(const char* source, const char* sink, const Options& o, double seconds)
+{
+  Setup s;
+  if (!openDevices(s, source, sink, o, true))
+    return 1;
+  auto closeAll = [&]
+  {
+    stopStreams(s);
+    snd_pcm_close(s.cap);
+    snd_pcm_close(s.play);
+  };
+  std::printf("probing '%s' -> '%s': %u ch, %u Hz, period %lu, buffer %lu, for %.1f s (+0.5 s startup, not counted)\n",
+              sink, source, s.nch, s.rate, static_cast<unsigned long>(s.period),
+              static_cast<unsigned long>(s.playBuffer), seconds);
+  std::fflush(stdout);
+
+  double trig = 0;
+  if (!startStreams(s, trig))
+  {
+    closeAll();
+    return 1;
+  }
+  snd_pcm_nonblock(s.cap, 1);
+  snd_pcm_nonblock(s.play, 1);
+
+  std::vector<int32_t> buf(std::max<size_t>(s.period, s.prefill) * s.nch, 0);
+  PointerStats         capStats, playStats;
+  size_t               read = 0, written = s.prefill;
+  size_t               overruns = 0, underruns = 0, startupXruns = 0;
+  const double         t0 = nowSeconds();
+  int                  rc = 0;
+  for (;;)
+  {
+    const double t = nowSeconds();
+    if (g_stop || t - t0 > 0.5 + seconds)
+      break;
+    const bool record = t - t0 >= 0.5;
+
+    // capture pointer
+    const snd_pcm_sframes_t ca = snd_pcm_avail(s.cap);
+    if (ca < 0)
+    {
+      std::fprintf(stderr, "capture: %s\n", snd_strerror(static_cast<int>(ca)));
+      rc = 1;
+      break;
+    }
+    // hardware position = read + avail; skipping frames does not change it
+    capStats.observe(read + static_cast<size_t>(ca), t, record);
+    if (static_cast<snd_pcm_uframes_t>(ca) > s.capBuffer)
+    {
+      const snd_pcm_sframes_t f = snd_pcm_forward(s.cap, static_cast<snd_pcm_uframes_t>(ca) - s.capBuffer + s.period);
+      if (f > 0)
+        read += static_cast<size_t>(f);
+      ++(record ? overruns : startupXruns);
+      continue;
+    }
+
+    // playback pointer: frames consumed so far
+    const snd_pcm_sframes_t pa = snd_pcm_avail(s.play);
+    if (pa < 0)
+    {
+      std::fprintf(stderr, "playback: %s\n", snd_strerror(static_cast<int>(pa)));
+      rc = 1;
+      break;
+    }
+    // frames consumed = written - queued; skipping frames does not change it
+    playStats.observe(written + static_cast<size_t>(pa) - s.playBuffer, t, record);
+    if (static_cast<snd_pcm_uframes_t>(pa) > s.playBuffer)
+    {
+      const snd_pcm_sframes_t f = snd_pcm_forward(s.play, static_cast<snd_pcm_uframes_t>(pa) - s.playBuffer);
+      if (f > 0)
+        written += static_cast<size_t>(f);
+      ++(record ? underruns : startupXruns);
+      continue;
+    }
+
+    // keep the duplex loop going: read whole periods, top up playback with silence
+    if (static_cast<snd_pcm_uframes_t>(ca) >= s.period)
+    {
+      const snd_pcm_sframes_t n = snd_pcm_readi(s.cap, buf.data(), s.period);
+      if (n > 0)
+        read += static_cast<size_t>(n);
+    }
+    const size_t target = read + s.prefill;
+    if (written < target)
+    {
+      std::fill(buf.begin(), buf.end(), 0);
+      const snd_pcm_sframes_t w = snd_pcm_writei(s.play, buf.data(), std::min(target - written, buf.size() / s.nch));
+      if (w > 0)
+        written += static_cast<size_t>(w);
+    }
+  }
+
+  std::printf("\n");
+  capStats.print("capture ", s.rate, s.capBuffer);
+  playStats.print("playback", s.rate, s.playBuffer);
+  std::printf("\nxruns: %zu capture overruns, %zu playback underruns (plus %zu during startup)\n", overruns,
+              underruns, startupXruns);
+  closeAll();
+  if (rc == 0 && overruns + underruns > 0)
+    rc = 2;
+  return rc;
+}
+
 // Finds the smallest playback buffer (and, for it, the largest period) that
 // runs 'trials' series of measurements in a row without an XRUN. Candidates
 // are period = 2^k (16 .. maxBuffer / 2) with buffer = 2, 3 or 4 periods,
@@ -911,7 +1120,10 @@ static int optimize(const char* source, const char* sink, const Options& base, l
     }
     if (passed < trials)
     {
-      std::printf("XRUN after %.1f s in trial %ld\n", last.seconds, passed + 1);
+      const char* kind = last.overruns && last.underruns ? "capture overrun + playback underrun"
+          : last.overruns                                ? "capture overrun"
+                                                         : "playback underrun";
+      std::printf("XRUN (%s) after %.1f s in trial %ld\n", kind, last.seconds, passed + 1);
       continue;
     }
 
@@ -934,7 +1146,8 @@ int main(int argc, char** argv)
   Options o;
   bool    optimizeMode = false;
   bool    runsGiven = false, maxGiven = false, bufferGiven = false;
-  long    trials = 3;
+  long    trials       = 3;
+  double  probeSeconds = 0;
 
   static const option longOpts[] = {
     { "help", no_argument, nullptr, 'H' },
@@ -942,7 +1155,7 @@ int main(int argc, char** argv)
   };
 
   int opt;
-  while ((opt = getopt_long(argc, argv, "s:c:n:a:L:m:p:b:Ot:", longOpts, nullptr)) != -1)
+  while ((opt = getopt_long(argc, argv, "s:c:n:a:L:m:p:b:Ot:W:", longOpts, nullptr)) != -1)
   {
     bool ok = true;
     switch (opt)
@@ -980,6 +1193,9 @@ int main(int argc, char** argv)
       case 't':
         ok = parseLong(optarg, trials) && trials > 0;
         break;
+      case 'W':
+        ok = parseDouble(optarg, probeSeconds) && probeSeconds > 0;
+        break;
       case 'H':
         usage(argv[0]);
         return 0;
@@ -1016,6 +1232,9 @@ int main(int argc, char** argv)
   const bool locked = mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
   std::printf("scheduling %s, memory %s\n", rt ? "SCHED_FIFO 70" : "normal (no rtprio)",
               locked ? "locked" : "not locked");
+
+  if (probeSeconds > 0)
+    return probe(source, sink, o, probeSeconds);
 
   if (optimizeMode)
   {

@@ -1,10 +1,11 @@
-#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <mem.h>
-#include <math.h>
+#include <string.h>
 #include <stdint.h>
+#include <time.h>
+#ifdef __MINGW32__
 #include <sys/time.h>
+#endif
 
 #include "convolve.h"
 
@@ -16,11 +17,11 @@ static CONV_readBuffer_Callback  inS_readCallback;
 static CONV_readBuffer_Callback  inK_readCallback;
 static CONV_writeBuffer_Callback out_writeCallback;
 
-static double const* inS;
-static double const* inK;
-static double*       out;
-static double*       tmp;
-static double*       tail;
+static double* inS;
+static double* inK;
+static double* out;
+static double* tmp;
+static double* tail;
 
 static unsigned allocSize;
 
@@ -30,15 +31,15 @@ static void     freeBuffers(void);
 static int      allocBuffers(void);
 static uint64_t getTimeUSec(void);
 
-void     TDConvolve(double result[], double const a[], double const b[], unsigned const size, double tmp[]);
-void     setEffort(unsigned const count);
-unsigned getTDConvolveBufferSize(unsigned const requestedSize);
+static void     TDConvolve(double result[], double const a[], double const b[], unsigned const size, double tmp[]);
+static void     setEffort(unsigned const count);
+static unsigned getTDConvolveBufferSize(unsigned const requestedSize);
 
 // ---------- PUBLIC FUNCTIONS -----------
 
 unsigned verbose;
 
-// when a read callback are NULL, all zeros is assumed for input data
+// when a read callback is NULL, all zeros is assumed for input data
 // when write callback is NULL, output is simply ignored
 int CONV_setupConvolution(unsigned inA_Size, unsigned inB_Size,
                           CONV_readBuffer_Callback inA_ReadCallback, CONV_readBuffer_Callback inB_ReadCallback,
@@ -81,21 +82,29 @@ int CONV_doConvolution(void)
 {
   uint64_t time = getTimeUSec();
   // fill kernel buffer and pad to allocSize with zeros
-  unsigned elems = 0;
+  unsigned elems = inK_size;
   if (inK_readCallback)
-    elems = (*inK_readCallback)((double*) inK, inK_size);                // returns actual # of elements read
-  memset((void*) &inK[elems], 0, (allocSize - elems) * sizeof(inK[0]));  // clear remaining values
+    elems = inK_readCallback(inK, inK_size);  // returns actual # of elements read
+  if (elems != inK_size)                      // premature end of kernel
+    return -1;
+  memset(&inK[elems], 0, (allocSize - elems) * sizeof(inK[0]));  // clear remaining values
 
   if (verbose)
+  {
     printf("   0%%");
+    fflush(stdout);
+  }
   int first = 1;
   while (1)
   {
     // read in an allocSize'd chunk of signal
-    elems = 0;
+    unsigned const wanted = inS_size < allocSize ? inS_size : allocSize;
+    elems                 = wanted;
     if (inS_readCallback)
-      elems = (*inS_readCallback)((double*) inS, allocSize);               // returns actual # of elements read
-    memset((void*) &inS[elems], 0, (allocSize - elems) * sizeof(inS[0]));  // clear remaining values
+      elems = inS_readCallback(inS, wanted);  // returns actual # of elements read
+    if (elems != wanted)                      // premature end of signal
+      return -1;
+    memset(&inS[elems], 0, (allocSize - elems) * sizeof(inS[0]));  // clear remaining values
 
     // convolve the chunks
     TDConvolve(out, inS, inK, allocSize, tmp);
@@ -109,7 +118,7 @@ int CONV_doConvolution(void)
     // write out data (only the signal part of the buffer)
     unsigned wrElems = elems;
     if (out_writeCallback)
-      wrElems = (*out_writeCallback)((double*) out, elems);  // returns actual # of elements written
+      wrElems = out_writeCallback(out, elems);  // returns actual # of elements written
     if (wrElems != elems)
       return -1;
 
@@ -124,11 +133,11 @@ int CONV_doConvolution(void)
     }
 
     // write out tail and terminate
-    if (out_writeCallback)
-      (*out_writeCallback)((double*) &out[elems], inK_size - 1);  // tail is one sample shorter than the kernel
+    if (out_writeCallback && out_writeCallback(&out[elems], inK_size - 1) != inK_size - 1)  // tail is one sample shorter than the kernel
+      return -1;
     time = getTimeUSec() - time;
     if (verbose)
-      printf(" done in %.2lfsec\n", (double) time / 1e6);
+      printf("\b\b\b\b100%% done in %.2lfsec\n", (double) time / 1e6);
     return 1;
   }  // while (1);
 }
@@ -137,21 +146,22 @@ int CONV_doConvolution(void)
 
 static void freeBuffers(void)
 {
-  tail = tail ? free((void*) tail), NULL : NULL;
-  tmp  = tmp ? free((void*) tmp), NULL : NULL;
-  out  = out ? free((void*) out), NULL : NULL;
-  inK  = inK ? free((void*) inK), NULL : NULL;
-  inS  = inS ? free((void*) inS), NULL : NULL;
+  free(tail);
+  free(tmp);
+  free(out);
+  free(inK);
+  free(inS);
+  tail = tmp = out = inK = inS = NULL;
 }
 
 static int allocBuffers(void)
 {
   // determine alloc size from kernel (which is <= signal)
-  inS  = (double const*) calloc(allocSize, sizeof(*inS));
-  inK  = (double const*) calloc(allocSize, sizeof(*inK));
-  out  = (double*) calloc(allocSize * 2, sizeof(*out));
-  tmp  = (double*) calloc(allocSize * 2, sizeof(*tmp));
-  tail = (double*) calloc(allocSize, sizeof(*tail));
+  inS  = calloc(allocSize, sizeof(*inS));
+  inK  = calloc(allocSize, sizeof(*inK));
+  out  = calloc(allocSize * 2, sizeof(*out));
+  tmp  = calloc(allocSize * 2, sizeof(*tmp));
+  tail = calloc(allocSize, sizeof(*tail));
   if (!inS || !inK || !out || !tmp || !tail)
   {
     freeBuffers();
@@ -169,7 +179,7 @@ static uint64_t getTimeUSec(void)
   if (gettimeofday(&tv, &tz))
     return 0;
   else
-    return 1000000ul * (uint64_t)(tv.tv_sec) + (uint64_t)(tv.tv_usec);
+    return 1000000ul * (uint64_t) (tv.tv_sec) + (uint64_t) (tv.tv_usec);
 
 #else
 
@@ -178,7 +188,7 @@ static uint64_t getTimeUSec(void)
   if (clock_gettime(CLOCK_MONOTONIC, &tp))
     return 0;
   else
-    return 1000000ul * (uint64_t)(tp.tv_sec) + (uint64_t)(tp.tv_nsec) / 1000ul;
+    return 1000000ul * (uint64_t) (tp.tv_sec) + (uint64_t) (tp.tv_nsec) / 1000ul;
 
 #endif
 }
@@ -190,26 +200,27 @@ static uint64_t getTimeUSec(void)
 #define CONV_DIRECT_MUL_SIZE (16)
 
 // local prototypes
-static inline void _mul_knuth(double r[], double const a[], double const b[], unsigned const w, double tmp[]);
-
+static void        mul_knuth(double r[], double const a[], double const b[], unsigned const w, double tmp[]);
 static inline void mul_brute(double r[], double const a[], double const b[], unsigned const w);
 
 static uint64_t effort;
 static uint64_t directCntr;
 static uint64_t directCntrThreshold;
-
-#define log2_of_3 1.5849625007211561814537389439478
+static int      percent;
 
 //--------------------------- PUBLIC FUNCTIONS -------------------------
 
-void setEffort(unsigned const count)
+static void setEffort(unsigned const count)
 {
   directCntr          = 0;
-  directCntrThreshold = (double) effort * (double) count / 100.1;
+  percent             = 0;
+  directCntrThreshold = effort * count / 100;
+  if (directCntrThreshold == 0)
+    directCntrThreshold = 1;
 }
 
-unsigned getTDConvolveBufferSize(unsigned const requestedSize)
-{  // Find the smallest possible partition size >= requesteSize
+static unsigned getTDConvolveBufferSize(unsigned const requestedSize)
+{  // Find the smallest possible partition size >= requestedSize
   //  Any valid partition size is of the form K * 2^N, with K being <= direct mul size, and N > 0
   unsigned directMulSize = requestedSize;
   unsigned powerOfTwo    = 0;
@@ -226,22 +237,24 @@ unsigned getTDConvolveBufferSize(unsigned const requestedSize)
     printf(", atom size=%u (of %u..%u), nesting=%u\n ==> partition size=%u",
            directMulSize, CONV_DIRECT_MUL_SIZE / 2 + 1, CONV_DIRECT_MUL_SIZE, powerOfTwo, result);
 
-  effort = pow((1 << powerOfTwo), log2_of_3);
+  effort = 1;  // number of brute-force multiplications per block: 3^nesting
+  for (unsigned i = 0; i < powerOfTwo; i++)
+    effort *= 3;
 
   return result;
 }
 
-void TDConvolve(double result[], double const a[], double const b[], unsigned const size, double tmp[])
-{  // tmp and r must be of length 2*w.
-  // w must be a value obtained by 'getConvolveBufferSize(requestedSize)'
-  // note the last value of r is zero by definition
-  _mul_knuth(result, a, b, size, tmp);
+static void TDConvolve(double result[], double const a[], double const b[], unsigned const size, double tmp[])
+{  // tmp and result must be of length 2*size.
+  // size must be a value obtained by 'getTDConvolveBufferSize(requestedSize)'
+  // note the last value of result is zero by definition
+  mul_knuth(result, a, b, size, tmp);
 }
 
 //--------------------------- LOCAL FUNCTIONS -------------------------
 
 // source: https://www.musicdsp.org/en/latest/Filters/66-time-domain-convolution-with-o-n-log2-3.html
-static void _mul_knuth(double r[], double const a[], double const b[], unsigned const w, double tmp[])
+static void mul_knuth(double r[], double const a[], double const b[], unsigned const w, double tmp[])
 {
   if (w > CONV_DIRECT_MUL_SIZE)
   {
@@ -252,9 +265,9 @@ static void _mul_knuth(double r[], double const a[], double const b[], unsigned 
     for (unsigned i = 0; i < m; i++)
       r[i + m] = b[i] - b[m + i];
 
-    _mul_knuth(tmp, r, r + m, m, tmp + w);
-    _mul_knuth(r, a, b, m, tmp + w);
-    _mul_knuth(r + w, a + m, b + m, m, tmp + w);
+    mul_knuth(tmp, r, r + m, m, tmp + w);
+    mul_knuth(r, a, b, m, tmp + w);
+    mul_knuth(r + w, a + m, b + m, m, tmp + w);
 
     for (unsigned i = 0; i < m; i++)
     {
@@ -270,7 +283,6 @@ static void _mul_knuth(double r[], double const a[], double const b[], unsigned 
 
 static inline void mul_brute(double r[], double const a[], double const b[], unsigned const w)
 {
-  static int   percent;
   double const ai = a[0];
   for (unsigned j = 0; j < w; j++)
     r[j] = ai * b[j];
@@ -288,6 +300,9 @@ static inline void mul_brute(double r[], double const a[], double const b[], uns
     if (++directCntr < directCntrThreshold)
       return;
     directCntr -= directCntrThreshold;
+    if (percent >= 100)
+      return;
     printf("\x08\x08\x08\x08%3i%%", ++percent);
+    fflush(stdout);
   }
 }

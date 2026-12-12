@@ -5,6 +5,7 @@
 #include <atomic>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -132,20 +133,27 @@ namespace conv
   std::size_t StreamPlan::bufferBytes() const noexcept
   {
     std::size_t const L = partition.size();
-    // kernel + batch input + batch result + tail + per-thread scratch
-    std::size_t values = L + batch * L + batch * 2 * L + L;
+    // kernel + batch input (interleaved and per channel) + batch result + tails + interleaved output
+    std::size_t values = kernelChannels * L + batch * L * (2 * signalChannels + 2 * outputChannels) + 2 * outputChannels * L;
     values += recursionDepth ? 4 * L : threads * blockScratchSize(partition);
     return values * sizeof(double);
   }
 
-  StreamPlan planStream(std::size_t signalSize, std::size_t kernelSize, unsigned threads)
+  StreamPlan planStream(std::size_t signalSize, std::size_t kernelSize, unsigned threads, unsigned signalChannels,
+                        unsigned kernelChannels)
   {
     if (signalSize == 0 || kernelSize == 0)
       throw std::invalid_argument("signal and kernel must not be empty");
+    if (signalChannels == 0 || kernelChannels == 0
+        || (signalChannels != kernelChannels && signalChannels != 1 && kernelChannels != 1))
+      throw std::invalid_argument("channel counts must be equal, or one of them must be 1");
 
     StreamPlan plan;
     plan.signalSize     = signalSize;
     plan.kernelSize     = kernelSize;
+    plan.signalChannels = signalChannels;
+    plan.kernelChannels = kernelChannels;
+    plan.outputChannels = std::max(signalChannels, kernelChannels);
     plan.partition      = choosePartition(kernelSize);
     std::size_t const L = plan.partition.size();
     plan.blocks         = (signalSize + L - 1) / L;
@@ -156,17 +164,19 @@ namespace conv
     if (threads == 1)
       return plan;
 
-    if (plan.blocks >= 2 * threads)
+    std::size_t const C = plan.outputChannels;
+    if (plan.blocks * C >= 2 * threads)
     {
-      // enough blocks: give every thread whole blocks, several per batch to balance the load
-      std::size_t const perBlock = 3 * L * sizeof(double);
-      plan.batch                 = std::clamp<std::size_t>(kMaxBatchBytes / perBlock, threads, 4 * threads);
+      // enough (block, channel) products: give every thread whole products, several per batch to balance the load
+      std::size_t const perBlock = (2 * signalChannels + 2 * C) * L * sizeof(double);
+      std::size_t const minBatch = (threads + C - 1) / C;
+      plan.batch                 = std::clamp<std::size_t>(kMaxBatchBytes / perBlock, minBatch, 4 * minBatch);
       plan.batch                 = std::min(plan.batch, plan.blocks);
       plan.threads               = threads;
       return plan;
     }
 
-    // few large blocks: parallelize the top recursion levels (3^depth concurrent sub-products)
+    // few large products: parallelize the top recursion levels (3^depth concurrent sub-products)
     std::size_t tasks = 1;
     while (plan.recursionDepth < plan.partition.nesting && tasks < threads)
     {
@@ -177,76 +187,131 @@ namespace conv
     return plan;
   }
 
-  void convolveStream(StreamPlan const &plan, ReadFn const &readSignal, std::span<double const> kernel,
+  void convolveStream(StreamPlan const &plan, ReadFn const &readSignal, std::span<std::span<double const> const> kernel,
                       WriteFn const &write, ProgressFn const &progress)
   {
-    if (kernel.size() != plan.kernelSize)
-      throw std::invalid_argument("kernel size does not match the plan");
+    if (kernel.size() != plan.kernelChannels || std::ranges::any_of(kernel, [&](auto k)
+                                                                    { return k.size() != plan.kernelSize; }))
+      throw std::invalid_argument("kernel does not match the plan");
 
     Recursion const   rec(plan.partition);
     std::size_t const L       = plan.partition.size();
+    std::size_t const S       = plan.signalChannels;
+    std::size_t const C       = plan.outputChannels;
     std::size_t const tailLen = plan.kernelSize - 1;  // tail is one sample shorter than the kernel
 
-    std::vector<double> k(L, 0.0);
-    std::ranges::copy(kernel, k.begin());
+    // zero-padded kernel channels
+    std::vector<double> k(plan.kernelChannels * L, 0.0);
+    for (std::size_t c = 0; c < plan.kernelChannels; ++c)
+      std::ranges::copy(kernel[c], k.begin() + c * L);
 
-    std::vector<double>              in(plan.batch * L);
-    std::vector<double>              res(plan.batch * 2 * L);
-    std::vector<double>              tail(tailLen, 0.0);
+    std::vector<double>              interleaved(plan.batch * L * std::max(S, C));
+    std::vector<double>              in(plan.batch * S * L);       // [block][signal channel][L]
+    std::vector<double>              res(plan.batch * C * 2 * L);  // [block][output channel][2L]
+    std::vector<double>              tail(C * tailLen, 0.0);       // [output channel][tailLen]
     std::vector<std::vector<double>> scratch(plan.recursionDepth ? 0 : plan.threads,
                                              std::vector<double>(blockScratchSize(plan.partition)));
+
+    // product of block i, output channel c
+    auto const product = [&](std::size_t t)
+    {
+      std::size_t const i = t / C, c = t % C;
+      return std::tuple { &res[(i * C + c) * 2 * L], &in[(i * S + (S == 1 ? 0 : c)) * L],
+                          &k[(plan.kernelChannels == 1 ? 0 : c) * L] };
+    };
+
+    // interleaves 'frames' frames of all output channels, starting at offset 'from' of each channel's result
+    auto const writeFrames = [&](std::size_t i, std::size_t from, std::size_t frames)
+    {
+      for (std::size_t c = 0; c < C; ++c)
+      {
+        double const *const r = &res[(i * C + c) * 2 * L + from];
+        for (std::size_t f = 0; f < frames; ++f)
+          interleaved[f * C + c] = r[f];
+      }
+      if (write(std::span<double const>(interleaved.data(), frames * C)) != frames)
+        throw std::runtime_error("Output write error");
+    };
 
     std::size_t remaining = plan.signalSize;
     std::size_t done      = 0;
     while (remaining > 0)
     {
-      // read a batch of blocks, zero-padding the last one
+      // read a batch of blocks and split it into zero-padded channel blocks
       std::size_t const nb   = std::min(plan.batch, (remaining + L - 1) / L);
       std::size_t const want = std::min(remaining, nb * L);
-      if (readSignal(std::span(in.data(), want)) != want)
+      if (readSignal(std::span(interleaved.data(), want * S)) != want)
         throw std::runtime_error("Unexpected end of signal");
-      std::fill(in.begin() + want, in.begin() + nb * L, 0.0);
+      for (std::size_t i = 0; i < nb; ++i)
+        for (std::size_t c = 0; c < S; ++c)
+        {
+          double *const     dst   = &in[(i * S + c) * L];
+          std::size_t const valid = std::min(L, want - std::min(want, i * L));
+          for (std::size_t f = 0; f < valid; ++f)
+            dst[f] = interleaved[(i * L + f) * S + c];
+          std::fill(dst + valid, dst + L, 0.0);
+        }
 
-      // convolve all blocks of the batch
-      auto const block = [&](std::size_t i, double *scr)
-      { karatsuba(rec, &res[i * 2 * L], &in[i * L], k.data(), L, scr); };
+      // convolve all (block, channel) products of the batch
+      std::size_t const products = nb * C;
       if (plan.recursionDepth)
-        for (std::size_t i = 0; i < nb; ++i)
-          karatsubaParallel(rec, &res[i * 2 * L], &in[i * L], k.data(), L, plan.recursionDepth);
-      else if (plan.threads > 1 && nb > 1)
+        for (std::size_t t = 0; t < products; ++t)
+        {
+          auto const [r, a, b] = product(t);
+          karatsubaParallel(rec, r, a, b, L, plan.recursionDepth);
+        }
+      else if (plan.threads > 1 && products > 1)
       {
         std::atomic<std::size_t>  next { 0 };
         std::vector<std::jthread> workers;
-        for (unsigned t = 0; t < std::min<std::size_t>(plan.threads, nb); ++t)
-          workers.emplace_back([&, t]
+        for (unsigned w = 0; w < std::min<std::size_t>(plan.threads, products); ++w)
+          workers.emplace_back([&, w]
                                {
-            for (std::size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < nb;)
-              block(i, scratch[t].data()); });
+            for (std::size_t t; (t = next.fetch_add(1, std::memory_order_relaxed)) < products;)
+            {
+              auto const [r, a, b] = product(t);
+              karatsuba(rec, r, a, b, L, scratch[w].data());
+            } });
       }  // workers join here
       else
-        for (std::size_t i = 0; i < nb; ++i)
-          block(i, scratch[0].data());
+        for (std::size_t t = 0; t < products; ++t)
+        {
+          auto const [r, a, b] = product(t);
+          karatsuba(rec, r, a, b, L, scratch[0].data());
+        }
 
       // overlap-add and write out, in order
       for (std::size_t i = 0; i < nb; ++i)
       {
-        double *const     out   = &res[i * 2 * L];
         std::size_t const elems = std::min(remaining, L);
-        for (std::size_t j = 0; j < tailLen; ++j)
-          out[j] += tail[j];
-
-        if (write(std::span<double const>(out, elems)) != elems)
-          throw std::runtime_error("Output write error");
+        for (std::size_t c = 0; c < C; ++c)
+        {
+          double *const out = &res[(i * C + c) * 2 * L];
+          for (std::size_t j = 0; j < tailLen; ++j)
+            out[j] += tail[c * tailLen + j];
+        }
+        writeFrames(i, 0, elems);
         remaining -= elems;
 
-        if (remaining > 0)
-          std::copy(out + L, out + L + tailLen, tail.begin());  // 2nd half holds the new tail
-        else if (write(std::span<double const>(out + elems, tailLen)) != tailLen)
-          throw std::runtime_error("Output write error");
+        if (remaining > 0)  // 2nd half holds the new tail
+          for (std::size_t c = 0; c < C; ++c)
+          {
+            double const *const out = &res[(i * C + c) * 2 * L];
+            std::copy(out + L, out + L + tailLen, tail.begin() + c * tailLen);
+          }
+        else
+          writeFrames(i, elems, tailLen);
 
         if (progress)
           progress(++done, plan.blocks);
       }
     }
+  }
+
+  void convolveStream(StreamPlan const &plan, ReadFn const &readSignal, std::span<double const> kernel,
+                      WriteFn const &write, ProgressFn const &progress)
+  {
+    std::array<std::span<double const>, 1> const k { kernel };
+    convolveStream(plan, readSignal, k, write, progress);
   }
 }

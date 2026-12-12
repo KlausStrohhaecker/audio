@@ -23,7 +23,7 @@ if(CONVOLVE_IPO)
 endif()
 
 # Note: no -ffast-math: the Karatsuba combination steps rely on IEEE evaluation order.
-add_library(convolver STATIC src/convolver.cpp)
+add_library(convolver STATIC src/convolver.cpp src/audio_file.cpp)
 target_include_directories(convolver PUBLIC src)
 target_link_libraries(convolver PUBLIC Threads::Threads)
 target_compile_options(convolver PUBLIC

@@ -1,11 +1,14 @@
 // Checks the convolver against a naive O(n*m) reference, for single blocks and for whole
-// streams in all three execution modes (single thread, block-parallel, recursion-parallel).
+// streams in all three execution modes (single thread, block-parallel, recursion-parallel),
+// mono and multichannel; and the audio file reader/writer for all encodings.
 
+#include "audio_file.hpp"
 #include "convolver.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -153,6 +156,160 @@ namespace
     }
     check(threw, "short read must throw");
   }
+  // interleaved multichannel stream; reference: per output channel naive convolution
+  void testMultichannel(std::mt19937_64 &rng)
+  {
+    struct Case
+    {
+      unsigned    sc, kc;
+      std::size_t ns, nk;
+    };
+    for (auto const [sc, kc, ns, nk] : { Case { 2, 1, 5000, 300 }, Case { 1, 2, 5000, 300 }, Case { 2, 2, 5000, 300 },
+                                         Case { 3, 3, 777, 64 }, Case { 2, 2, 3000, 2999 }, Case { 1, 4, 10, 3 } })
+    {
+      std::vector<std::vector<double>> sig(sc), ker(kc);
+      for (auto &v : sig)
+        v = randomValues(ns, rng);
+      for (auto &v : ker)
+        v = randomValues(nk, rng);
+      std::vector<double> inter(ns * sc);
+      for (std::size_t f = 0; f < ns; ++f)
+        for (unsigned c = 0; c < sc; ++c)
+          inter[f * sc + c] = sig[c][f];
+      std::vector<std::span<double const>> kspans(ker.begin(), ker.end());
+
+      for (unsigned threads : { 1u, 12u })
+      {
+        conv::StreamPlan const plan = conv::planStream(ns, nk, threads, sc, kc);
+        unsigned const         C    = plan.outputChannels;
+        std::vector<double>    out;
+        std::size_t            pos = 0;
+        conv::convolveStream(
+            plan,
+            [&](std::span<double> buf)
+            {
+              std::size_t const frames = std::min(buf.size() / sc, ns - pos);
+              std::copy_n(inter.begin() + pos * sc, frames * sc, buf.begin());
+              pos += frames;
+              return frames;
+            },
+            kspans,
+            [&](std::span<double const> buf)
+            {
+              out.insert(out.end(), buf.begin(), buf.end());
+              return buf.size() / C;
+            });
+
+        bool ok = out.size() == plan.outputSize() * C;
+        for (unsigned c = 0; ok && c < C; ++c)
+        {
+          auto const          ref = naive(sig[sc == 1 ? 0 : c], ker[kc == 1 ? 0 : c]);
+          std::vector<double> got(ref.size());
+          for (std::size_t f = 0; f < ref.size(); ++f)
+            got[f] = out[f * C + c];
+          ok = maxError(got, ref) < 1e-10 * static_cast<double>(nk);
+        }
+        check(ok, "multichannel " + std::to_string(sc) + "ch x " + std::to_string(kc) + "ch, " + std::to_string(ns) + " x " + std::to_string(nk) + ", " + std::to_string(threads) + " threads");
+      }
+    }
+    bool threw = false;
+    try
+    {
+      conv::planStream(100, 10, 1, 2, 3);
+    }
+    catch (std::invalid_argument const &)
+    {
+      threw = true;
+    }
+    check(threw, "2 x 3 channels must be rejected");
+  }
+
+  void testEncodings()
+  {
+    using audio::Encoding;
+    for (Encoding e : { Encoding::U8, Encoding::S8, Encoding::U16, Encoding::S16, Encoding::U24, Encoding::S24,
+                        Encoding::U32, Encoding::S32, Encoding::F32, Encoding::F64 })
+    {
+      std::size_t const      bits = 8 * audio::bytesPerSample(e);
+      double const           lsb  = audio::isFloat(e) ? 0.0 : std::ldexp(1.0, 1 - static_cast<int>(bits));
+      std::vector<double>    in { 0.0, 0.5, -0.5, -1.0, 0.25 + lsb, 1.0 - lsb, 0.123456789, 2.0, -3.0 };
+      std::vector<std::byte> bytes(in.size() * audio::bytesPerSample(e));
+      double                 peak    = 0;
+      std::uint64_t const    clipped = audio::encode(e, in.data(), bytes.data(), in.size(), 1.0, peak);
+      std::vector<double>    out(in.size());
+      audio::decode(e, bytes.data(), out.data(), out.size());
+
+      std::string const n = "encoding " + std::string(audio::name(e));
+      check(peak == 3.0, n + ": peak");
+      check(clipped == (audio::isFloat(e) ? 0u : 2u), n + ": clip count");
+      double const tol = audio::isFloat(e) ? (e == Encoding::F32 ? 1e-7 : 0.0) : lsb / 2;
+      for (std::size_t i = 0; i < 7; ++i)
+        check(std::abs(out[i] - in[i]) <= tol, n + ": value " + std::to_string(in[i]));
+      if (!audio::isFloat(e))
+        check(out[7] == 1.0 - lsb && out[8] == -1.0, n + ": clipping");
+      check(audio::parseEncoding(audio::name(e)) == e, n + ": name round trip");
+    }
+    check(audio::parseEncoding("s2") == Encoding::S16 && audio::parseEncoding("dbl") == Encoding::F64
+              && audio::parseEncoding("ub") == Encoding::U8 && audio::parseEncoding("sl") == Encoding::S32
+              && !audio::parseEncoding("ul"),
+          "encoding aliases");
+  }
+
+  void testFiles(std::mt19937_64 &rng)
+  {
+    using audio::Container;
+    using audio::Encoding;
+    auto const dir = std::filesystem::temp_directory_path() / ("convolver_test_" + std::to_string(rng()));
+    std::filesystem::create_directories(dir);
+
+    struct Case
+    {
+      Container   container;
+      Encoding    encoding;
+      unsigned    channels;
+      std::size_t frames;
+    };
+    for (auto const [container, encoding, channels, frames] :
+         { Case { Container::Wav, Encoding::U8, 1, 101 }, Case { Container::Wav, Encoding::S16, 2, 100 },
+           Case { Container::Wav, Encoding::S24, 2, 77 }, Case { Container::Wav, Encoding::S24, 1, 77 },
+           Case { Container::Wav, Encoding::S32, 6, 10 }, Case { Container::Wav, Encoding::F32, 2, 1000 },
+           Case { Container::Wav, Encoding::F64, 1, 5 }, Case { Container::Raw, Encoding::S16, 1, 33 },
+           Case { Container::Raw, Encoding::U24, 1, 33 }, Case { Container::Raw, Encoding::F64, 1, 33 } })
+    {
+      std::string const name = std::string(container == Container::Wav ? "wav " : "raw ") + std::string(audio::name(encoding))
+          + " " + std::to_string(channels) + "ch";
+      auto const path = dir / ("t." + std::string(container == Container::Wav ? "wav" : audio::name(encoding)));
+      auto       data = randomValues(frames * channels, rng);
+      {
+        audio::Writer w(path, { container, encoding }, channels, 44100, frames);
+        w.write(std::span(data).first(data.size() / 2 / channels * channels));
+        w.write(std::span(data).subspan(data.size() / 2 / channels * channels));
+        w.close();
+      }
+      audio::Reader r(path);  // type detected from header / extension
+      auto const   &f = r.format();
+      check(f.type.container == container && f.type.encoding == encoding && f.channels == channels && f.frames == frames
+                && (container == Container::Raw || f.sampleRate == 44100),
+            name + ": format");
+      auto const   ch  = r.readChannels();
+      double const tol = audio::isFloat(encoding) ? (encoding == Encoding::F32 ? 1e-7 : 0.0)
+                                                  : std::ldexp(1.0, -8 * static_cast<int>(audio::bytesPerSample(encoding)) + 1);
+      bool         ok  = ch.size() == channels;
+      for (unsigned c = 0; ok && c < channels; ++c)
+        for (std::size_t i = 0; i < frames; ++i)
+          ok = ok && std::abs(ch[c][i] - data[i * channels + c]) <= tol;
+      check(ok, name + ": samples");
+    }
+
+    // a WAV with an unknown extension is still detected; a raw file without known extension is f8
+    std::filesystem::copy_file(dir / "t.wav", dir / "wav.bin");
+    check(audio::Reader(dir / "wav.bin").format().type.container == Container::Wav, "WAV detection by header");
+    check(audio::Reader(dir / "t.f64", audio::FileType { Container::Raw, Encoding::S32 }).format().frames == 66, "forced type");
+    std::filesystem::copy_file(dir / "t.f64", dir / "f8.bin");
+    check(audio::Reader(dir / "f8.bin").format().type.encoding == Encoding::F64, "default type f8");
+
+    std::filesystem::remove_all(dir);
+  }
 }
 
 int main()
@@ -162,6 +319,9 @@ int main()
   testBlocks(rng);
   testStreams(rng);
   testShortRead();
+  testMultichannel(rng);
+  testEncodings();
+  testFiles(rng);
   if (failures == 0)
     std::puts("all convolver tests passed");
   return failures == 0 ? 0 : 1;

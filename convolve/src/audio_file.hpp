@@ -69,6 +69,13 @@ namespace audio
   std::uint64_t encode(Encoding e, double const *src, std::byte *dst, std::size_t n, double gain,
                        double &peak) noexcept;  // returns # of clipped samples
 
+  // Exact integer access (integer encodings only): values as stored, unsigned formats offset to signed,
+  // e.g. s16 and u16 both give -32768..32767. encodeInt clips to the range of the encoding, returns the
+  // # of clipped samples and updates peak (largest absolute value before clipping).
+  unsigned      bitsPerSample(Encoding e) noexcept;
+  void          decodeInt(Encoding e, std::byte const *src, std::int64_t *dst, std::size_t n) noexcept;
+  std::uint64_t encodeInt(Encoding e, std::int64_t const *src, std::byte *dst, std::size_t n, std::uint64_t &peak) noexcept;
+
   struct FileCloser
   {
     void operator()(std::FILE *f) const noexcept
@@ -96,6 +103,10 @@ namespace audio
     // reads all remaining frames, one vector per channel
     std::vector<std::vector<double>> readChannels();
 
+    // integer versions, see decodeInt(); throw std::logic_error for float encodings
+    std::size_t                            readInt(std::span<std::int64_t> interleaved);
+    std::vector<std::vector<std::int64_t>> readChannelsInt();
+
    private:
     void parseWav(std::filesystem::path const &path);
 
@@ -116,6 +127,9 @@ namespace audio
     // writes interleaved.size() / channels frames, returns # of frames written
     std::size_t write(std::span<double const> interleaved);
 
+    // integer version (integer encodings only, gain ignored), see encodeInt(); peakInt() is in LSB
+    std::size_t writeInt(std::span<std::int64_t const> interleaved);
+
     // completes the file and checks for errors (throws)
     void close();
 
@@ -126,6 +140,10 @@ namespace audio
     std::uint64_t clipped() const noexcept
     {
       return clipped_;  // # of samples clipped to the integer range
+    }
+    std::uint64_t peakInt() const noexcept
+    {
+      return peakInt_;
     }
 
    private:
@@ -139,6 +157,7 @@ namespace audio
     double                 gain_;
     double                 peak_    = 0.0;
     std::uint64_t          clipped_ = 0;
+    std::uint64_t          peakInt_ = 0;
     std::vector<std::byte> buffer_;
   };
 }

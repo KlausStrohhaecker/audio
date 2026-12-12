@@ -1,14 +1,17 @@
 // Checks the convolver against a naive O(n*m) reference, for single blocks and for whole
 // streams in all three execution modes (single thread, block-parallel, recursion-parallel),
-// mono and multichannel; and the audio file reader/writer for all encodings.
+// mono and multichannel; exact integer convolution against an __int128 reference, requantization;
+// and the audio file reader/writer for all encodings.
 
 #include "audio_file.hpp"
 #include "convolver.hpp"
+#include "requantize.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -310,6 +313,152 @@ namespace
 
     std::filesystem::remove_all(dir);
   }
+  void testRequantize()
+  {
+    using conv::Rounding;
+    struct Case
+    {
+      std::int64_t x;
+      int          shift;
+      std::int64_t even, up, floor;
+    };
+    for (auto const [x, shift, even, up, floor] :
+         { Case { 3, 1, 2, 2, 1 }, Case { 1, 1, 0, 1, 0 }, Case { -1, 1, 0, 0, -1 }, Case { -3, 1, -2, -1, -2 },
+           Case { 5, 2, 1, 1, 1 }, Case { 7, 2, 2, 2, 1 }, Case { -7, 2, -2, -2, -2 }, Case { -6, 2, -2, -1, -2 },
+           Case { 10, 2, 2, 3, 2 }, Case { 42, 0, 42, 42, 42 }, Case { -42, 0, -42, -42, -42 }, Case { -5, -3, -40, -40, -40 } })
+    {
+      std::string const n = "requantize(" + std::to_string(x) + ", " + std::to_string(shift) + ")";
+      check(conv::requantize(x, shift, Rounding::Even) == even, n + " even");
+      check(conv::requantize(x, shift, Rounding::Up) == up, n + " up");
+      check(conv::requantize(x, shift, Rounding::Floor) == floor, n + " floor");
+    }
+    constexpr auto max64 = std::numeric_limits<std::int64_t>::max();
+    constexpr auto min64 = std::numeric_limits<std::int64_t>::min();
+    check(conv::requantize(conv::i128 { 1 } << 62, -2, Rounding::Even) == max64, "left shift saturates up");
+    check(conv::requantize(-(conv::i128 { 1 } << 62), -1, Rounding::Even) == min64, "left shift exact at int64 min");
+    check(conv::requantize(conv::i128 { 1 } << 100, 10, Rounding::Even) == max64, "result saturates");
+    check(conv::requantize((conv::i128 { 1 } << 100) + (conv::i128 { 1 } << 50), 50, Rounding::Floor)
+              == (std::int64_t { 1 } << 50) + 1,
+          "128-bit right shift");
+    check(conv::toSigned(std::uint64_t(0) - 5) == -5 && conv::toSigned(conv::u128(0) - 5) == -5, "two's complement");
+    // s16 output: 32767.5 rounds up (even: 32768 clips), 32767.4 does not
+    check(conv::minimalShift(-65535, 65534, 16, Rounding::Even) == 1 && conv::minimalShift(-65536, 65535, 16, Rounding::Even) == 2
+              && conv::minimalShift(-65536, 65535, 16, Rounding::Floor) == 1 && conv::minimalShift(-3, 3, 16, Rounding::Even) == -13,
+          "minimalShift");
+  }
+
+  // exact integer streams; reference: naive convolution in __int128
+  template <conv::Sample T>
+  void testExact(std::mt19937_64 &rng, unsigned bits, std::string const &tname)
+  {
+    struct Case
+    {
+      unsigned    sc, kc;
+      std::size_t ns, nk;
+    };
+    std::uniform_int_distribution<std::int64_t> dist(-(std::int64_t { 1 } << (bits - 1)), (std::int64_t { 1 } << (bits - 1)) - 1);
+    for (auto const [sc, kc, ns, nk] : { Case { 1, 1, 5000, 300 }, Case { 2, 1, 3000, 1000 }, Case { 2, 2, 4096, 4096 },
+                                         Case { 1, 2, 20000, 100 }, Case { 1, 1, 7, 1 } })
+    {
+      std::vector<std::vector<std::int64_t>> sig(sc, std::vector<std::int64_t>(ns)), ker(kc, std::vector<std::int64_t>(nk));
+      for (auto &v : sig)
+        std::ranges::generate(v, [&]
+                              { return dist(rng); });
+      for (auto &v : ker)
+        std::ranges::generate(v, [&]
+                              { return dist(rng); });
+      sig[0][0] = ker[0][0] = -(std::int64_t { 1 } << (bits - 1));  // extreme values
+      std::vector<std::vector<T>> kerT;
+      for (auto const &k : ker)
+      {
+        auto &kt = kerT.emplace_back(nk);
+        std::ranges::transform(k, kt.begin(), [](std::int64_t v)
+                               { return static_cast<T>(v); });
+      }
+      std::vector<std::span<T const>> kspans(kerT.begin(), kerT.end());
+
+      for (unsigned threads : { 1u, 12u })
+      {
+        conv::StreamPlan const plan = conv::planStream<T>(ns, nk, threads, sc, kc);
+        unsigned const         C    = plan.outputChannels;
+        std::vector<T>         out;
+        std::size_t            pos = 0;
+        conv::convolveStream<T>(
+            plan,
+            [&](std::span<T> buf)
+            {
+              std::size_t const frames = std::min(buf.size() / sc, ns - pos);
+              for (std::size_t f = 0; f < frames; ++f)
+                for (unsigned c = 0; c < sc; ++c)
+                  buf[f * sc + c] = static_cast<T>(sig[c][pos + f]);
+              pos += frames;
+              return frames;
+            },
+            kspans,
+            [&](std::span<T const> buf)
+            {
+              out.insert(out.end(), buf.begin(), buf.end());
+              return buf.size() / C;
+            });
+
+        bool ok = out.size() == plan.outputSize() * C;
+        for (unsigned c = 0; ok && c < C; ++c)
+        {
+          auto const &a = sig[sc == 1 ? 0 : c];
+          auto const &b = ker[kc == 1 ? 0 : c];
+          for (std::size_t n = 0; ok && n < plan.outputSize(); ++n)
+          {
+            conv::i128 ref = 0;
+            for (std::size_t j = n >= ns ? n - ns + 1 : 0; j <= std::min(n, nk - 1); ++j)
+              ref += conv::i128 { a[n - j] } * b[j];
+            ok = conv::toSigned(out[n * C + c]) == ref;
+          }
+        }
+        check(ok, "exact " + tname + " " + std::to_string(bits) + "-bit values, " + std::to_string(sc) + "ch x " + std::to_string(kc) + "ch, " + std::to_string(ns) + " x " + std::to_string(nk) + ", " + std::to_string(threads) + " threads");
+      }
+    }
+  }
+
+  void testIntegerFiles(std::mt19937_64 &rng)
+  {
+    using audio::Container;
+    using audio::Encoding;
+    auto const dir = std::filesystem::temp_directory_path() / ("convolver_int_test_" + std::to_string(rng()));
+    std::filesystem::create_directories(dir);
+    for (auto const &[container, encoding] :
+         { std::pair { Container::Wav, Encoding::U8 }, std::pair { Container::Wav, Encoding::S16 }, std::pair { Container::Wav, Encoding::S24 },
+           std::pair { Container::Wav, Encoding::S32 }, std::pair { Container::Raw, Encoding::S8 }, std::pair { Container::Raw, Encoding::U16 },
+           std::pair { Container::Raw, Encoding::U24 }, std::pair { Container::Raw, Encoding::U32 } })
+    {
+      std::int64_t const        half = std::int64_t { 1 } << (audio::bitsPerSample(encoding) - 1);
+      std::vector<std::int64_t> in { -half, half - 1, 0, 1, -1, half / 3, -half / 7, half, -half - 5, 3 };  // 2 clip, 10 values
+      auto const                path = dir / ("i." + std::string(container == Container::Wav ? "wav" : audio::name(encoding)));
+      std::uint64_t             clipped, peak;
+      {
+        audio::Writer w(path, { container, encoding }, 2, 48000, in.size() / 2);
+        w.writeInt(in);
+        w.close();
+        clipped = w.clipped();
+        peak    = w.peakInt();
+      }
+      audio::Reader r(path);
+      auto const    ch = r.readChannelsInt();
+      std::string   n  = std::string(container == Container::Wav ? "wav " : "raw ") + std::string(audio::name(encoding));
+      bool          ok = ch.size() == (container == Container::Wav ? 2u : 1u);
+      if (ok && container == Container::Wav)
+        for (std::size_t i = 0; i < in.size(); ++i)
+        {
+          std::int64_t const expect = std::clamp(in[i], -half, half - 1);
+          ok                        = ok && ch[i % 2][i / 2] == expect;
+        }
+      else if (ok)
+        for (std::size_t i = 0; i < in.size(); ++i)
+          ok = ok && ch[0][i] == std::clamp(in[i], -half, half - 1);
+      check(ok, n + ": integer round trip");
+      check(clipped == 2 && peak == static_cast<std::uint64_t>(half + 5), n + ": clip count and peak");
+    }
+    std::filesystem::remove_all(dir);
+  }
 }
 
 int main()
@@ -322,6 +471,11 @@ int main()
   testMultichannel(rng);
   testEncodings();
   testFiles(rng);
+  testRequantize();
+  testExact<std::uint64_t>(rng, 16, "u64");
+  testExact<std::uint64_t>(rng, 24, "u64");
+  testExact<conv::u128>(rng, 32, "u128");
+  testIntegerFiles(rng);
   if (failures == 0)
     std::puts("all convolver tests passed");
   return failures == 0 ? 0 : 1;

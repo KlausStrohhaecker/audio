@@ -34,6 +34,44 @@ namespace audio
     }
 
     template <unsigned N, bool Signed>
+    void rawDecode(std::byte const *src, std::int64_t *dst, std::size_t n) noexcept
+    {
+      constexpr unsigned     shift = 64 - 8 * N;
+      constexpr std::int64_t half  = std::int64_t { 1 } << (8 * N - 1);
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        std::uint64_t const u = loadLE<N>(src + i * N);
+        dst[i]                = Signed ? static_cast<std::int64_t>(u << shift) >> shift : static_cast<std::int64_t>(u) - half;
+      }
+    }
+
+    template <unsigned N, bool Signed>
+    std::uint64_t rawEncode(std::int64_t const *src, std::byte *dst, std::size_t n, std::uint64_t &peak) noexcept
+    {
+      constexpr std::int64_t half    = std::int64_t { 1 } << (8 * N - 1);
+      std::uint64_t          clipped = 0;
+      std::uint64_t          pk      = peak;
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        std::int64_t v = src[i];
+        pk             = std::max(pk, v < 0 ? std::uint64_t(0) - static_cast<std::uint64_t>(v) : static_cast<std::uint64_t>(v));
+        if (v >= half)
+        {
+          v = half - 1;
+          ++clipped;
+        }
+        else if (v < -half)
+        {
+          v = -half;
+          ++clipped;
+        }
+        storeLE<N>(dst + i * N, static_cast<std::uint64_t>(v + (Signed ? 0 : half)));
+      }
+      peak = pk;
+      return clipped;
+    }
+
+    template <unsigned N, bool Signed>
     void decodeInt(std::byte const *src, double *dst, std::size_t n) noexcept
     {
       constexpr unsigned     shift = 64 - 8 * N;
@@ -311,6 +349,65 @@ namespace audio
     return 0;
   }
 
+  unsigned bitsPerSample(Encoding e) noexcept
+  {
+    return 8 * static_cast<unsigned>(bytesPerSample(e));
+  }
+
+  void decodeInt(Encoding e, std::byte const *src, std::int64_t *dst, std::size_t n) noexcept
+  {
+    switch (e)
+    {
+      case Encoding::U8:
+        return rawDecode<1, false>(src, dst, n);
+      case Encoding::S8:
+        return rawDecode<1, true>(src, dst, n);
+      case Encoding::U16:
+        return rawDecode<2, false>(src, dst, n);
+      case Encoding::S16:
+        return rawDecode<2, true>(src, dst, n);
+      case Encoding::U24:
+        return rawDecode<3, false>(src, dst, n);
+      case Encoding::S24:
+        return rawDecode<3, true>(src, dst, n);
+      case Encoding::U32:
+        return rawDecode<4, false>(src, dst, n);
+      case Encoding::S32:
+        return rawDecode<4, true>(src, dst, n);
+      case Encoding::F32:
+      case Encoding::F64:
+        std::fill_n(dst, n, 0);
+        return;
+    }
+  }
+
+  std::uint64_t encodeInt(Encoding e, std::int64_t const *src, std::byte *dst, std::size_t n, std::uint64_t &peak) noexcept
+  {
+    switch (e)
+    {
+      case Encoding::U8:
+        return rawEncode<1, false>(src, dst, n, peak);
+      case Encoding::S8:
+        return rawEncode<1, true>(src, dst, n, peak);
+      case Encoding::U16:
+        return rawEncode<2, false>(src, dst, n, peak);
+      case Encoding::S16:
+        return rawEncode<2, true>(src, dst, n, peak);
+      case Encoding::U24:
+        return rawEncode<3, false>(src, dst, n, peak);
+      case Encoding::S24:
+        return rawEncode<3, true>(src, dst, n, peak);
+      case Encoding::U32:
+        return rawEncode<4, false>(src, dst, n, peak);
+      case Encoding::S32:
+        return rawEncode<4, true>(src, dst, n, peak);
+      case Encoding::F32:
+      case Encoding::F64:
+        return 0;
+    }
+    return 0;
+  }
+
   // ---------- Reader ----------
 
   Reader::Reader(std::filesystem::path const &path, std::optional<FileType> type)
@@ -452,6 +549,33 @@ namespace audio
     return got;
   }
 
+  std::size_t Reader::readInt(std::span<std::int64_t> interleaved)
+  {
+    if (isFloat(format_.type.encoding))
+      throw std::logic_error("integer read from a float file");
+    std::size_t const frames = static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, interleaved.size() / format_.channels));
+    std::size_t const bytes  = bytesPerSample(format_.type.encoding);
+    buffer_.resize(frames * format_.channels * bytes);
+    std::size_t const got = std::fread(buffer_.data(), bytes * format_.channels, frames, file_.get());
+    decodeInt(format_.type.encoding, buffer_.data(), interleaved.data(), got * format_.channels);
+    remaining_ -= got;
+    return got;
+  }
+
+  std::vector<std::vector<std::int64_t>> Reader::readChannelsInt()
+  {
+    std::size_t const         frames = static_cast<std::size_t>(remaining_);
+    unsigned const            C      = format_.channels;
+    std::vector<std::int64_t> all(frames * C);
+    if (readInt(all) != frames)
+      throw std::runtime_error("read error");
+    std::vector<std::vector<std::int64_t>> channels(C, std::vector<std::int64_t>(frames));
+    for (std::size_t i = 0; i < frames; ++i)
+      for (unsigned c = 0; c < C; ++c)
+        channels[c][i] = all[i * C + c];
+    return channels;
+  }
+
   std::vector<std::vector<double>> Reader::readChannels()
   {
     std::size_t const   frames = static_cast<std::size_t>(remaining_);
@@ -556,6 +680,20 @@ namespace audio
     std::size_t const bytes  = bytesPerSample(type_.encoding);
     buffer_.resize(n * bytes);
     clipped_ += encode(type_.encoding, interleaved.data(), buffer_.data(), n, gain_, peak_);
+    std::size_t const done = std::fwrite(buffer_.data(), bytes * channels_, frames, file_.get());
+    written_ += done;
+    return done;
+  }
+
+  std::size_t Writer::writeInt(std::span<std::int64_t const> interleaved)
+  {
+    if (isFloat(type_.encoding))
+      throw std::logic_error("integer write to a float file");
+    std::size_t const frames = interleaved.size() / channels_;
+    std::size_t const n      = frames * channels_;
+    std::size_t const bytes  = bytesPerSample(type_.encoding);
+    buffer_.resize(n * bytes);
+    clipped_ += encodeInt(type_.encoding, interleaved.data(), buffer_.data(), n, peakInt_);
     std::size_t const done = std::fwrite(buffer_.data(), bytes * channels_, frames, file_.get());
     written_ += done;
     return done;

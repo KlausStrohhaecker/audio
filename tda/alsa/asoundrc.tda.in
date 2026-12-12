@@ -1,0 +1,54 @@
+# ALSA config for the tda (time-domain averaging) plugin. Append to ~/.asoundrc (or include it:
+#   </path/to/asoundrc.tda>
+# ) and restart the application.
+
+# Where to find the plugin (not needed if it lives in ALSA's own plugin dir)
+pcm_type.tda {
+    lib "@TDA_PLUGIN_DIR@/libasound_module_pcm_tda.so"
+}
+
+# Capture device "tda_capture": records from PipeWire/Pulse (its default input) and
+# replaces the recording by the running average once "tda-ctl tda-start" is given.
+pcm.tda_capture {
+    type plug
+    slave.pcm {
+        type tda
+        name "default"          # shared-memory block: tda-ctl (without -n)
+        slave.pcm "plug:pulse"
+    }
+    hint {
+        show on
+        description "Capture with time-domain averaging (tda-ctl)"
+    }
+}
+
+# Playback device "tda_playback": averages the signal on its way to PipeWire/Pulse
+# (its default output). Controlled with "tda-ctl -n playback".
+pcm.tda_playback {
+    type plug
+    slave.pcm {
+        type tda
+        name "playback"
+        slave.pcm "plug:pulse"
+    }
+    hint {
+        show on
+        description "Playback with time-domain averaging (tda-ctl -n playback)"
+    }
+}
+
+# Capture straight from a sound card, bypassing PipeWire: change CARD=ess to your
+# card ("arecord -l" lists them). PipeWire must release the card first:
+#   pactl set-card-profile alsa_card.<...> off
+#pcm.tda_capture_hw {
+#    type plug
+#    slave.pcm {
+#        type tda
+#        name "default"
+#        slave.pcm "plughw:CARD=ess,DEV=0"
+#    }
+#    hint {
+#        show on
+#        description "Capture with time-domain averaging, direct from the card"
+#    }
+#}

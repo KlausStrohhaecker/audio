@@ -8,7 +8,7 @@ endif()
 
 option(TDA_NATIVE "Optimize for the CPU of the build machine (-march=native)" ON)
 option(TDA_TESTS "Build the unit tests" ON)
-option(TDA_ALSA "Build the ALSA plugin and tda-ctl" ON)
+option(TDA_ALSA "Build the ALSA plugin and tda-ctrl" ON)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,13 +52,13 @@ if(TDA_ALSA)
   target_link_libraries(asound_module_pcm_tda PRIVATE tda_core ALSA::ALSA)
   target_link_options(asound_module_pcm_tda PRIVATE $<$<CONFIG:Release>:-s>)
 
-  add_executable(tda-ctl alsa/tda-ctl.cpp)
-  target_link_libraries(tda-ctl PRIVATE tda_core ALSA::ALSA)
-  target_link_options(tda-ctl PRIVATE $<$<CONFIG:Release>:-s>)
+  add_executable(tda-ctrl alsa/tda-ctrl.cpp)
+  target_link_libraries(tda-ctrl PRIVATE tda_core ALSA::ALSA)
+  target_link_options(tda-ctrl PRIVATE $<$<CONFIG:Release>:-s>)
 
   set(TDA_PLUGIN_DIR ${CMAKE_INSTALL_FULL_LIBDIR}/alsa-lib)
   install(TARGETS asound_module_pcm_tda LIBRARY DESTINATION ${TDA_PLUGIN_DIR})
-  install(TARGETS tda-ctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(TARGETS tda-ctrl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
   # example ALSA config with the plugin's install path filled in
   configure_file(alsa/asoundrc.tda.in asoundrc.tda @ONLY)

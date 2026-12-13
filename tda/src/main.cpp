@@ -3,6 +3,7 @@
 #include "audio_file.hpp"
 #include "report.hpp"
 #include "tda.hpp"
+#include "units.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -41,7 +42,8 @@ namespace
         "  Headerless files are little-endian and mono (multichannel output is written interleaved).\n"
         "\n"
         " Options:\n"
-        "  -b <n>     block size in frames, > 0 (required)\n"
+        "  -b <n>     block size in frames, > 0 (required). Multipliers: ki Mi Gi (2^10 2^20 2^30)\n"
+        "             and k M G (10^3 10^6 10^9), e.g. 64ki = 65536, 48k = 48000, 1.5Mi = 1572864\n"
         "  -k <n>     number of initial blocks to skip (default 0)\n"
         "  -q         quiet operation\n"
         "  -e <enc>   sample encoding of WAV output: u8 s16 s24 s32 f32 f64\n"
@@ -119,7 +121,11 @@ namespace
         opt.verbose = false;
       else if (arg == "-b")
       {
-        opt.blockSize = parseNumber<std::uint64_t>(valueOf(), "block size");
+        std::string_view const v = valueOf();
+        auto const             b = tda::parseCount(v);
+        if (!b)
+          throw UsageError(std::format("Invalid block size '{}' (a whole number of frames, e.g. 65536, 64ki, 48k)", v));
+        opt.blockSize = *b;
         if (opt.blockSize == 0)
           throw UsageError("Block size must be > 0");
         if (opt.blockSize > std::numeric_limits<std::size_t>::max())

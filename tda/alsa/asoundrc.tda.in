@@ -8,22 +8,23 @@ pcm_type.tda {
 }
 
 # Capture device "tda_capture": records from PipeWire/Pulse (its default input) and
-# replaces the recording by the running average once "tda-ctl tda-start" is given.
+# replaces the recording by the running average once "tda-ctrl start" is given
+# (see "tda-ctrl --help" for bypass, hold and reset).
 pcm.tda_capture {
     type plug
     slave.pcm {
         type tda
-        name "default"          # shared-memory block: tda-ctl (without -n)
+        name "default"          # shared-memory block: tda-ctrl (without -n)
         slave.pcm "plug:pulse"
     }
     hint {
         show on
-        description "Capture with time-domain averaging (tda-ctl)"
+        description "Capture with time-domain averaging (tda-ctrl)"
     }
 }
 
 # Playback device "tda_playback": averages the signal on its way to PipeWire/Pulse
-# (its default output). Controlled with "tda-ctl -n playback".
+# (its default output). Controlled with "tda-ctrl -n playback".
 pcm.tda_playback {
     type plug
     slave.pcm {
@@ -33,7 +34,7 @@ pcm.tda_playback {
     }
     hint {
         show on
-        description "Playback with time-domain averaging (tda-ctl -n playback)"
+        description "Playback with time-domain averaging (tda-ctrl -n playback)"
     }
 }
 

@@ -95,15 +95,26 @@ namespace tda
     }
     m2Total_.resize(config.channels);
     ms2Total_.resize(config.channels);
+    startBlock();
   }
 
   void Averager::reset() noexcept  // O(channels): the per-position values are overwritten by the next first block
   {
-    pos_     = 0;
-    blocks_  = 0;
-    skipped_ = 0;
+    pos_            = 0;
+    blocks_         = 0;
+    skipped_        = 0;
+    pausedBlocks_   = 0;
+    pauseRequested_ = false;
     std::ranges::fill(m2Total_, Compensated {});
     std::ranges::fill(ms2Total_, Compensated {});
+    startBlock();
+  }
+
+  void Averager::pause(bool on) noexcept
+  {
+    pauseRequested_ = on;
+    if (pos_ == 0)
+      startBlock();
   }
 
   void Averager::add(std::span<std::int64_t const> interleaved)
@@ -128,16 +139,19 @@ namespace tda
     while (!interleaved.empty())
     {
       std::size_t const take = std::min(n_ - pos_, interleaved.size());
-      if (!skipping())
+      if (active_)
         accumulate(interleaved.data(), take);
       interleaved = interleaved.subspan(take);
       if ((pos_ += take) == n_)
       {
         pos_ = 0;
-        if (skipping())
+        if (active_)
+          ++blocks_;
+        else if (skipping())
           ++skipped_;
         else
-          ++blocks_;
+          ++pausedBlocks_;
+        startBlock();
       }
     }
   }
@@ -257,7 +271,7 @@ namespace tda
       return result;
     // values per channel: blocks_ per position, plus the frames of the incomplete block
     double const size   = static_cast<double>(config_.blockSize);
-    double const values = static_cast<double>(blocks_) * size + static_cast<double>(skipping() ? 0 : pos_ / config_.channels);
+    double const values = static_cast<double>(blocks_) * size + static_cast<double>(active_ ? pos_ / config_.channels : 0);
     double const n      = values / size;  // mean # of values per position
     for (unsigned c = 0; c < config_.channels; ++c)
     {

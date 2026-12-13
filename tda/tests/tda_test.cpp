@@ -3,6 +3,7 @@
 // trailing partial block, float input, the noise estimate and argument checks.
 
 #include "tda.hpp"
+#include "units.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +11,8 @@
 #include <format>
 #include <limits>
 #include <numbers>
+#include <optional>
+#include <string_view>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -269,6 +272,88 @@ namespace
     }
   }
 
+  // pause/resume take effect at block boundaries; paused blocks are not averaged
+  void testPause(std::mt19937_64 &rng)
+  {
+    std::size_t const                           size = 20, channels = 2, n = size * channels;
+    std::uniform_int_distribution<std::int64_t> dist(-1000, 1000);
+    std::vector<std::vector<std::int64_t>>      blocks(7, std::vector<std::int64_t>(n));
+    for (auto &b : blocks)
+      std::ranges::generate(b, [&]
+                            { return dist(rng); });
+
+    tda::Averager avg({ .blockSize = size, .channels = channels, .inputBits = 16, .skipBlocks = 1 });
+    auto const    add = [&](std::size_t b, std::size_t from, std::size_t to)
+    { avg.add(std::span<std::int64_t const>(blocks[b]).subspan(from * channels, (to - from) * channels)); };
+
+    add(0, 0, size);  // skipped
+    add(1, 0, size);  // averaged
+    add(2, 0, 7);
+    avg.pause(true);  // mid-block: block 2 is still completed
+    check(avg.pauseRequested() && !avg.paused(), "pause pending until the block boundary");
+    add(2, 7, size);
+    check(avg.paused() && avg.blocks() == 2, "paused at the block boundary");
+    add(3, 0, size);  // discarded
+    add(4, 0, 5);
+    avg.pause(false);  // mid-block: the rest of block 4 is discarded too
+    check(avg.paused(), "resume pending until the block boundary");
+    add(4, 5, size);
+    check(!avg.paused() && avg.pausedBlocks() == 2, "resumed at the block boundary");
+    add(5, 0, size);  // averaged
+    avg.pause(true);  // at a boundary: at once
+    check(avg.paused(), "pause at a boundary applies at once");
+    add(6, 0, size);  // discarded
+
+    std::vector<std::int64_t> out(n), ref(n);
+    avg.average(out, 16);
+    for (std::size_t i = 0; i < n; ++i)
+      ref[i] = roundEven(blocks[1][i] + blocks[2][i] + blocks[5][i], 3);
+    check(avg.blocks() == 3 && avg.skipped() == 1 && avg.pausedBlocks() == 3 && out == ref, "average skips the paused blocks");
+    check(avg.noise().size() == channels, "noise estimate while paused");
+
+    avg.reset();
+    check(!avg.paused() && !avg.pauseRequested() && avg.pausedBlocks() == 0, "reset clears the pause");
+  }
+
+  void testParseCount()
+  {
+    struct Case
+    {
+      std::string_view             text;
+      std::optional<std::uint64_t> value;
+    };
+    Case const cases[] = {
+      { "65536", 65536 },
+      { "32ki", 32768 },
+      { "32Ki", 32768 },
+      { "64ki", 65536 },
+      { "1Mi", 1048576 },
+      { "1.5Mi", 1572864 },
+      { "2Gi", 2147483648ull },
+      { "48k", 48000 },
+      { "48K", 48000 },
+      { "1.2M", 1200000 },
+      { "2.5k", 2500 },
+      { "0.5ki", 512 },
+      { "4G", 4000000000ull },
+      { "18446744073709551615", 18446744073709551615ull },
+      { "1.0001k", std::nullopt },  // 1000.1: not whole
+      { "0.3ki", std::nullopt },    // 307.2
+      { "18446744073709551616", std::nullopt },
+      { "20000000000G", std::nullopt },  // > 2^64
+      { "", std::nullopt },
+      { "ki", std::nullopt },
+      { ".", std::nullopt },
+      { "32 ki", std::nullopt },
+      { "32kb", std::nullopt },
+      { "-5", std::nullopt },
+      { "1..5k", std::nullopt },
+      { "32m", std::nullopt },  // no milli
+    };
+    for (auto const &c : cases)
+      check(tda::parseCount(c.text) == c.value, std::format("parseCount(\"{}\")", c.text));
+  }
+
   void testErrors()
   {
     check(throws([]
@@ -329,6 +414,8 @@ int main()
   testFloatInput();
   testNoise(rng);
   testNoiseTotals(rng);
+  testPause(rng);
+  testParseCount();
   testErrors();
   if (failures == 0)
     std::printf("all tests passed\n");

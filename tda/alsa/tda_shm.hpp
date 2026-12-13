@@ -1,12 +1,14 @@
 #pragma once
 
-// Shared-memory block /dev/shm/alsa-tda-<name> between the ALSA "tda" PCM plugin and tda-ctl.
+// Shared-memory block /dev/shm/alsa-tda-<name> between the ALSA "tda" PCM plugin and tda-ctrl.
 //
-// Control (written by tda-ctl, read by the plugin at every transfer):
+// Control (written by tda-ctrl, read by the plugin at every transfer):
 //   blockSize, skipBlocks: parameters for the next start
 //   run:      1 while averaging is wanted
-//   startSeq: incremented by every tda-start; a change restarts the averaging with the current parameters
-// Status (written by the plugin, read by tda-ctl): consistent snapshots through a seqlock (statusSeq).
+//   startSeq: incremented by every start/reset; a change restarts the averaging with the current parameters
+//   bypass:   1: output the input, the averaging continues in the background
+//   hold:     1: pause the averaging (from the next block boundary); the output is the frozen average
+// Status (written by the plugin, read by tda-ctrl): consistent snapshots through a seqlock (statusSeq).
 //
 // All fields are lock-free atomics, which work across processes in shared memory.
 
@@ -22,7 +24,7 @@
 namespace tda::shm
 {
   inline constexpr std::uint32_t kMagic       = 0x41414454u;  // "TDAA"
-  inline constexpr std::uint32_t kVersion     = 1;
+  inline constexpr std::uint32_t kVersion     = 2;
   inline constexpr unsigned      kMaxChannels = 8;  // channels with a noise estimate in the status
 
   enum class State : std::uint32_t
@@ -30,14 +32,14 @@ namespace tda::shm
     Idle,       // pass-through, not averaging
     Skipping,   // pass-through, discarding the initial blocks
     First,      // pass-through, collecting the first block
-    Averaging,  // output is the average of the complete blocks
+    Averaging,  // averaging (see 'paused' and 'bypass' for what is updated and output)
     Error,      // pass-through; see 'error'
   };
 
   enum class Error : std::uint32_t
   {
     None,
-    NoBlockSize,  // tda-start without a block size
+    NoBlockSize,  // start without a block size
     NoMemory,     // the averager could not be allocated
     TooLarge,     // block size * channels beyond the address space (32-bit systems)
     Format,       // sample format not supported
@@ -54,6 +56,9 @@ namespace tda::shm
     std::uint64_t blocks, skipped, position;
     double        inputNoise[kMaxChannels], residualNoise[kMaxChannels], signal[kMaxChannels];  // powers, FS = 1
     std::uint32_t estimates;                                                                    // # of channels with a noise estimate (0 before 2 blocks)
+    std::uint32_t bypass;                                                                       // the output is the input
+    std::uint32_t paused;                                                                       // hold is in effect: the current block is not averaged
+    std::uint64_t pausedBlocks;                                                                 // blocks not averaged because of hold
   };
 
   struct Block
@@ -66,12 +71,14 @@ namespace tda::shm
     std::atomic<std::uint64_t> skipBlocks;
     std::atomic<std::uint32_t> run;
     std::atomic<std::uint32_t> startSeq;
+    std::atomic<std::uint32_t> bypass;
+    std::atomic<std::uint32_t> hold;
 
     // status
     std::atomic<std::uint32_t> frames;  // frames processed by the plugin (wraps): stream liveness
     std::atomic<std::uint32_t> statusSeq;
-    std::atomic<std::uint32_t> state, error, format, channels, rate, capture, estimates;
-    std::atomic<std::uint64_t> activeBlockSize, activeSkip, blocks, skipped, position;
+    std::atomic<std::uint32_t> state, error, format, channels, rate, capture, estimates, bypassed, paused;
+    std::atomic<std::uint64_t> activeBlockSize, activeSkip, blocks, skipped, position, pausedBlocks;
     std::atomic<double>        inputNoise[kMaxChannels], residualNoise[kMaxChannels], signal[kMaxChannels];
 
     void writeStatus(Status const &s) noexcept  // single writer: the plugin
@@ -91,6 +98,9 @@ namespace tda::shm
       skipped.store(s.skipped, std::memory_order_relaxed);
       position.store(s.position, std::memory_order_relaxed);
       estimates.store(s.estimates, std::memory_order_relaxed);
+      bypassed.store(s.bypass, std::memory_order_relaxed);
+      paused.store(s.paused, std::memory_order_relaxed);
+      pausedBlocks.store(s.pausedBlocks, std::memory_order_relaxed);
       for (unsigned c = 0; c < kMaxChannels; ++c)
       {
         inputNoise[c].store(s.inputNoise[c], std::memory_order_relaxed);
@@ -118,6 +128,9 @@ namespace tda::shm
         s.skipped               = skipped.load(std::memory_order_relaxed);
         s.position              = position.load(std::memory_order_relaxed);
         s.estimates             = estimates.load(std::memory_order_relaxed);
+        s.bypass                = bypassed.load(std::memory_order_relaxed);
+        s.paused                = paused.load(std::memory_order_relaxed);
+        s.pausedBlocks          = pausedBlocks.load(std::memory_order_relaxed);
         for (unsigned c = 0; c < kMaxChannels; ++c)
         {
           s.inputNoise[c]    = inputNoise[c].load(std::memory_order_relaxed);
@@ -144,6 +157,17 @@ namespace tda::shm
     if (fd < 0)
       return nullptr;
     fchmod(fd, 0666);  // not restricted by umask: any user's application may use the plugin
+
+    // a block of another layout version is cleared (truncated to zero and regrown)
+    std::uint32_t header[2] = {};
+    if (pread(fd, header, sizeof(header), 0) == static_cast<ssize_t>(sizeof(header)) && (header[0] != kMagic || header[1] != kVersion))
+      if (ftruncate(fd, 0) < 0)
+      {
+        int const e = errno;
+        ::close(fd);
+        errno = e;
+        return nullptr;
+      }
 
     struct stat st;
     if (fstat(fd, &st) < 0 || (static_cast<std::size_t>(st.st_size) < sizeof(Block) && ftruncate(fd, sizeof(Block)) < 0))

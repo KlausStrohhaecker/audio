@@ -33,7 +33,7 @@ The project has two parts:
 |---|---|---|
 | `tda_core` library | `src/tda.hpp`, `src/tda.cpp` | the averaging itself, no file I/O |
 | `tda` program | `src/main.cpp` | options, file reading and writing, report |
-| ALSA plugin and `tda-ctl` | `alsa/` | averaging on a live capture or playback stream, see [alsa/README.md](alsa/README.md) |
+| ALSA plugin and `tda-ctrl` | `alsa/` | averaging on a live capture or playback stream, see [alsa/README.md](alsa/README.md) |
 
 File reading and writing come from the `convolve` project
 (`../convolve/src/audio_file.cpp`), so both tools support the same file types.
@@ -48,7 +48,7 @@ cmake --build tda/build
 ```
 
 This builds `tda/build/tda`, the unit test `tda/build/tda_test`, and the ALSA
-plugin with its control app `tda-ctl` (installation and use:
+plugin with its control app `tda-ctrl` (installation and use:
 [alsa/README.md](alsa/README.md)). Run the test with:
 
 ```bash
@@ -61,7 +61,7 @@ CMake options:
 |---|---|---|
 | `TDA_NATIVE` | `ON` | optimize for the build machine's CPU (`-march=native`) |
 | `TDA_TESTS` | `ON` | build the unit test |
-| `TDA_ALSA` | `ON` | build the ALSA plugin and `tda-ctl` (needs `libasound2-dev`) |
+| `TDA_ALSA` | `ON` | build the ALSA plugin and `tda-ctrl` (needs `libasound2-dev`) |
 
 ## Usage
 
@@ -71,12 +71,27 @@ tda  [options]  -b <frames>  [-t type] <input>  [-t type] <output>
 
 | Option | Meaning |
 |---|---|
-| `-b <n>` | block size in frames, > 0 (required) |
+| `-b <n>` | block size in frames, > 0 (required); multipliers allowed, see below |
 | `-k <n>` | number of initial blocks to skip (default 0) |
 | `-q` | quiet operation |
 | `-e <enc>` | sample encoding of WAV output: `u8 s16 s24 s32 f32 f64` (default: the input's integer encoding for integer input, else `f32`) |
 | `-r <Hz>` | sample rate written to WAV output (default: from a WAV input, else 48000) |
 | `-t <type>` | file type of the file name that follows |
+
+The block size takes a multiplier suffix. Binary multipliers make the common
+2^N sizes short, decimal ones suit sample-rate-based lengths:
+
+| Suffix | Factor | Example |
+|---|---|---|
+| `ki` or `Ki` | 2^10 = 1024 | `32ki` = 32768, `64ki` = 65536 |
+| `Mi` | 2^20 = 1048576 | `1Mi` = 1048576, `1.5Mi` = 1572864 |
+| `Gi` | 2^30 | `2Gi` = 2147483648 |
+| `k` or `K` | 10^3 | `48k` = 48000, `2.5k` = 2500 |
+| `M` | 10^6 | `1.2M` = 1200000 |
+| `G` | 10^9 | |
+
+A fraction is allowed as long as the result is a whole number of frames:
+`0.5ki` = 512 works, but `0.3ki` (307.2) is refused.
 
 The file type comes from `-t`, else from the WAV header, else from the file
 extension. If none of these gives a type, f8 is assumed.
@@ -97,13 +112,13 @@ Average a 24-bit WAV recording of a test signal with a period of 65536 samples,
 skipping the first two periods. The output is 24-bit WAV:
 
 ```bash
-tda -b 65536 -k 2 recording.wav average.wav
+tda -b 64ki -k 2 recording.wav average.wav
 ```
 
 The same, with the exact average rounded once to 32-bit float:
 
 ```bash
-tda -b 65536 -k 2 -e f32 recording.wav average.wav
+tda -b 64ki -k 2 -e f32 recording.wav average.wav
 ```
 
 A headerless 16-bit input file and a 64-bit float output file:
@@ -188,7 +203,9 @@ for (auto const &e : avg.noise())        // per channel, powers with full scale 
 | `blocks()`, `skipped()`, `pendingFrames()` | complete blocks averaged, blocks skipped, frames of the incomplete block (its position) |
 | `average(span<int64_t>, outBits, first = 0)` | integer input only: average scaled to `outBits` (1…32), not clipped |
 | `average(span<double>, first = 0)`, `average(span<float>, first = 0)` | average at full scale ±1 |
-| `reset()` | start over with no blocks, keeping the configuration and the memory (constant time) |
+| `reset()` | start over with no blocks, not paused, keeping the configuration and the memory (constant time) |
+| `pause(bool)` | pause or resume the averaging; takes effect at the next block boundary (at once on a boundary). While paused, added frames only advance the position |
+| `paused()`, `pauseRequested()`, `pausedBlocks()` | the current block is discarded because of a pause; a pause is requested; blocks discarded while paused |
 | `noise()` | `NoiseEstimate` for each channel, including the incomplete block's frames; empty with fewer than 2 complete blocks |
 | `noiseReductionDb(n)` | 10·log10(n) |
 

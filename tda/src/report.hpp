@@ -1,6 +1,6 @@
 #pragma once
 
-// Text of the noise-estimate table, shared by the tda tool and tda-ctl.
+// Text of the noise-estimate table, shared by the tda tool and tda-ctrl.
 
 #include "tda.hpp"
 

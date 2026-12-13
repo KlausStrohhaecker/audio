@@ -1,16 +1,17 @@
 // pcm_tda.cpp: ALSA external filter plugin ("type tda") for time-domain averaging.
 //
-// Pass-through until tda-ctl starts the averaging. From then on, the plugin feeds every frame into a
+// Pass-through until tda-ctrl starts the averaging. From then on, the plugin feeds every frame into a
 // tda::Averager and outputs, for each position in the block, the running average of all complete
 // blocks instead of the incoming frame. The average is updated with every block, so the noise keeps
 // dropping. Until the first block (after the skipped ones) is complete, the input passes through.
-// Works on playback and capture streams.
+// Bypass outputs the input while the averaging continues; hold pauses the averaging (from the next
+// block boundary on) and keeps outputting the frozen average. Works on playback and capture streams.
 //
 // Sample formats: S16, S24 (in 32 bit), S24_3LE, S32, FLOAT; client and slave use the same format.
 // Integer formats are averaged exactly (see tda.hpp). Put a "plug" in front of the plugin for others.
 //
 // Control and status go through shared memory /dev/shm/alsa-tda-<name> (tda_shm.hpp).
-// A new start (tda-start) or a stream (re)start (prepare, e.g. after an xrun) restarts the averaging.
+// A new start (start, reset) or a stream (re)start (prepare, e.g. after an xrun) restarts the averaging.
 //
 // Config:
 //   pcm.x {
@@ -69,6 +70,7 @@ namespace
     bool                           restart = true;  // (re)start the averaging at the next transfer if running
     std::uint32_t                  seenSeq = 0;     // startSeq of the current run
     int                            bits    = -1;
+    bool                           bypass  = false;  // output the input, keep averaging
     tda::shm::Status               status {};
 
     std::vector<std::int64_t> inInt, outInt;  // interleaved scratch buffers
@@ -195,9 +197,10 @@ namespace
     p.restart           = false;
     p.status.blockSize  = p.shm->blockSize.load(std::memory_order_relaxed);
     p.status.skipBlocks = p.shm->skipBlocks.load(std::memory_order_relaxed);
-    p.status.blocks = p.status.skipped = p.status.position = 0;
-    p.status.estimates                                     = 0;
-    p.status.error                                         = ShmError::None;
+    p.status.blocks = p.status.skipped = p.status.position = p.status.pausedBlocks = 0;
+    p.status.paused                                                                = 0;
+    p.status.estimates                                                             = 0;
+    p.status.error                                                                 = ShmError::None;
 
     bool const        fits = p.status.blockSize <= std::numeric_limits<std::size_t>::max() / std::max(1u, p.ext.channels);
     tda::Config const config { .blockSize  = fits ? static_cast<std::size_t>(p.status.blockSize) : 0,
@@ -249,7 +252,7 @@ namespace
         p.outInt.resize(n);
       }
       gather(ext.format, ch, src, srcOffset, frames, p.inInt.data());
-      if (p.avg->blocks())  // before adding: the average of the complete blocks
+      if (p.avg->blocks() && !p.bypass)  // before adding: the average of the blocks so far
       {
         p.avg->average(std::span(p.outInt.data(), n), static_cast<unsigned>(p.bits), first);
         scatter(ext.format, p.bits, ch, dst, dstOffset, frames, p.outInt.data());
@@ -266,7 +269,7 @@ namespace
         p.outFloat.resize(n);
       }
       gather(ch, src, srcOffset, frames, p.inFloat.data());
-      if (p.avg->blocks())  // before adding: the average of the complete blocks
+      if (p.avg->blocks() && !p.bypass)  // before adding: the average of the blocks so far
       {
         p.avg->average(std::span(p.outFloat.data(), n), first);
         scatter(ch, dst, dstOffset, frames, p.outFloat.data());
@@ -284,6 +287,10 @@ namespace
     try
     {
       syncControl(p);
+      p.bypass        = p.shm->bypass.load(std::memory_order_relaxed) != 0;
+      p.status.bypass = p.bypass;
+      if (p.avg)
+        p.avg->pause(p.shm->hold.load(std::memory_order_relaxed) != 0);  // takes effect at a block boundary
       if (!p.avg)
         snd_pcm_areas_copy(dst, dstOffset, src, srcOffset, ext->channels, size, ext->format);
       else
@@ -295,9 +302,11 @@ namespace
           processSegment(p, dst, dstOffset + done, src, srcOffset + done, frames);
           done += frames;
         }
-        p.status.blocks   = p.avg->blocks();
-        p.status.skipped  = p.avg->skipped();
-        p.status.position = p.avg->pendingFrames();
+        p.status.blocks       = p.avg->blocks();
+        p.status.skipped      = p.avg->skipped();
+        p.status.position     = p.avg->pendingFrames();
+        p.status.paused       = p.avg->paused();
+        p.status.pausedBlocks = p.avg->pausedBlocks();
         updateNoise(p);  // O(channels)
         p.status.state = p.status.skipped < p.status.skipBlocks ? State::Skipping
             : p.status.blocks == 0                              ? State::First

@@ -57,7 +57,7 @@ namespace tda
       return config_.inputBits != 0;
     }
 
-    // starts over (no blocks, no frames pending), keeping the configuration and the memory
+    // starts over (no blocks, no frames pending, not paused), keeping the configuration and the memory
     void reset() noexcept;
 
     // add interleaved frames (size a multiple of channels); integer version for integer input only,
@@ -73,6 +73,25 @@ namespace tda
     {
       return skipped_;
     }
+    std::uint64_t pausedBlocks() const noexcept  // # of blocks discarded while paused
+    {
+      return pausedBlocks_;
+    }
+
+    // Pausing: while paused, added frames only advance the position; they are not averaged. A pause
+    // request takes effect at the next block boundary (the current block is still completed), and so
+    // does a resume (the rest of the current block is discarded), so the block alignment and the
+    // per-position counts stay consistent. At a block boundary (pendingFrames() == 0) it applies at once.
+    void pause(bool on) noexcept;
+    bool pauseRequested() const noexcept
+    {
+      return pauseRequested_;
+    }
+    bool paused() const noexcept  // the current block is discarded because of a pause
+    {
+      return !active_ && !skipping();
+    }
+
     std::size_t pendingFrames() const noexcept  // frames of the incomplete block (also while skipping):
                                                 // the position in the block of the next frame added
     {
@@ -112,14 +131,18 @@ namespace tda
     template <class T>
     void addSamples(std::span<T const> interleaved);
     template <class T>
-    void accumulate(T const *src, std::size_t count) noexcept;  // within one block, not skipping
+    void accumulate(T const *src, std::size_t count) noexcept;  // within one active block
+    void startBlock() noexcept                                  // decides whether the next block is averaged
+    {
+      active_ = !skipping() && !pauseRequested_;
+    }
     bool skipping() const noexcept
     {
       return skipped_ < config_.skipBlocks;
     }
     std::uint64_t count(std::size_t i) const noexcept  // values averaged at value index i
     {
-      return blocks_ + (i < pos_ && !skipping() ? 1 : 0);
+      return blocks_ + (i < pos_ && active_ ? 1 : 0);
     }
     void checkAverage(std::size_t first, std::size_t size) const;
     template <class T>
@@ -128,7 +151,9 @@ namespace tda
     Config        config_;
     std::size_t   n_;           // values per block
     std::size_t   pos_    = 0;  // values of the incomplete block
-    std::uint64_t blocks_ = 0, skipped_ = 0;
+    std::uint64_t blocks_ = 0, skipped_ = 0, pausedBlocks_ = 0;
+    bool          pauseRequested_ = false;
+    bool          active_;  // the current block is being averaged (not skipped, not paused)
 
     // Per position, not initialized: the first block of a run writes them instead of adding (so
     // neither the allocation nor reset() has to touch the whole block at once).

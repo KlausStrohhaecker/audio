@@ -253,8 +253,9 @@ to every `tda-ctrl` command.
   last) stream.
 - **settings**: the block size and skip for the next `start` or `reset`,
   whether averaging is started, and whether bypass or hold is on. **in use**
-  appears when the block size or skip differ from the ones the running
-  averaging uses: they take effect only with `start` or `reset`.
+  appears when the skip differs from the one the running averaging uses: a
+  new skip takes effect with `start` or `reset`. A new block size restarts a
+  started averaging at once.
 - **progress**: blocks averaged, skipped and not averaged because of hold
   ("held"), and the position in the current block.
 - **output**: the average, or the input (bypass, or no complete block yet).
@@ -392,7 +393,7 @@ tda-ctrl [-n <name>] <command> [<command> ...]
 
 | Command | Meaning |
 |---|---|
-| `set-blocksize <frames>` | block size for the next start: the period of the signal in frames. Multipliers: `ki`/`Ki`, `Mi`, `Gi` (2^10, 2^20, 2^30) and `k`/`K`, `M`, `G` (10^3, 10^6, 10^9), e.g. `64ki` = 65536, `48k` = 48000; a fraction is allowed if the result is whole (`1.5Mi`). With the suffix `ms` or `s`, a time, converted at the rate of the last stream (e.g. `set-blocksize 100ms`) |
+| `set-blocksize <frames>` | block size for the next start: the period of the signal in frames. Multipliers: `ki`/`Ki`, `Mi`, `Gi` (2^10, 2^20, 2^30) and `k`/`K`, `M`, `G` (10^3, 10^6, 10^9), e.g. `64ki` = 65536, `48k` = 48000; a fraction is allowed if the result is whole (`1.5Mi`). With the suffix `ms` or `s`, a time, converted at the rate of the last stream (e.g. `set-blocksize 100ms`). If averaging is started and the size differs from the current one, the averaging restarts from block 1 with the new size, as with `reset` |
 | `set-skip <blocks>` | initial blocks to discard at the next start (default 0) |
 | `start` | start averaging with the current settings. If it is already running, it starts over from block 1 |
 | `stop` | stop averaging; the input passes through again |
@@ -407,7 +408,8 @@ tda-ctrl [-n <name>] <command> [<command> ...]
 | `-n <name>` | shared-memory block, matches `name` in the plugin config (default: `default`) |
 | `-h`, `--help` | show the help |
 
-`start`, `stop` and `reset` end a hold. Bypass stays as set until you change
+`start`, `stop` and `reset` end a hold, and so does a block-size change that
+restarts the averaging. Bypass stays as set until you change
 it, also across `start` and `stop`.
 
 Example: hold the average, then later continue:

@@ -38,7 +38,8 @@ namespace
         "  set-blocksize <frames>   block size for the next start: the period of the signal in frames.\n"
         "                           Multipliers: ki Mi Gi (2^10 2^20 2^30) and k M G (10^3 10^6 10^9),\n"
         "                           e.g. 64ki = 65536, 48k = 48000. Suffix 'ms' or 's': a time at the\n"
-        "                           stream's sample rate, e.g. 100ms\n"
+        "                           stream's sample rate, e.g. 100ms. A different size restarts a\n"
+        "                           started averaging from block 1 (like reset)\n"
         "  set-skip <blocks>        initial blocks to discard at the next start (default 0)\n"
         "  start                    start averaging with the current settings (restarts it if running)\n"
         "  stop                     stop averaging: the plugin passes the input through again\n"
@@ -262,8 +263,14 @@ namespace
         std::uint64_t const b = parseBlockSize(value(), *shm);
         if (b == 0)
           throw Failure { "the block size must be > 0" };
-        shm->blockSize.store(b);
+        bool const changed = shm->blockSize.exchange(b) != b;
         print(stdout, "block size {} frames{}\n", b, frameTime(b, shm->readStatus().rate));
+        if (changed && shm->run.load() != 0)  // the old average doesn't fit the new block: start over
+        {
+          shm->hold.store(0, std::memory_order_release);
+          shm->startSeq.fetch_add(1, std::memory_order_release);
+          print(stdout, "averaging restarted with the new block size\n");
+        }
       }
       else if (cmd == "set-skip")
       {

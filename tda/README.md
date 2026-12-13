@@ -72,6 +72,9 @@ tda  [options]  -b <frames>  [-t type] <input>  [-t type] <output>
 | Option | Meaning |
 |---|---|
 | `-b <n>` | block size in frames, > 0 (required); multipliers allowed, see below |
+| `-b <f>Hz` | block size from a test-tone frequency, e.g. `1000.5Hz`: the shortest block in which that tone repeats exactly |
+| `-d <band>` | with `-b <f>Hz`: the band for the hint naming a nearby tone with a shorter block, for the next recording: a percentage (default `1`; e.g. `0.5`, `2%`) or a frequency (`0.5Hz`); `0` turns the hint off. The average always uses `<f>` itself |
+| `-f <n>` | FFT size: `-b` is then the signal period, and the block becomes the smallest whole number of periods covering an FFT of `<n>` (best for spectrum analysis, see below), e.g. `-b 96 -f 32ki` gives 32832 |
 | `-k <n>` | number of initial blocks to skip (default 0) |
 | `-q` | quiet operation |
 | `-e <enc>` | sample encoding of WAV output: `u8 s16 s24 s32 f32 f64` (default: the input's integer encoding for integer input, else `f32`) |
@@ -92,6 +95,29 @@ The block size takes a multiplier suffix. Binary multipliers make the common
 
 A fraction is allowed as long as the result is a whole number of frames:
 `0.5ki` = 512 works, but `0.3ki` (307.2) is refused.
+
+With the suffix `Hz`, `-b` gives a test-tone frequency, as entered in the
+signal generator, and the block becomes the shortest one in which that tone
+repeats exactly at the sample rate: `-b 1000.5Hz` at 96 kHz is 64000 frames
+(667 cycles). A frequency with two decimals can need a long block, up to 100
+seconds (`1000.37Hz`). Unlike `tda-ctrl set-blocksize`, `tda` does not
+look for a nearby frequency with a shorter block: the recording already
+holds the tone that was played, and only its own frequency fits. It does
+name it as a hint for the next recording, though, as `tda-ctrl` would pick it
+(same decimals, within ±1 % or the band given with `-d`, with `-f` closest
+to the FFT size):
+
+```
+ tone: 1000.20 Hz: 1667 cycle(s) per block
+ hint: for the next recording, 1000.00 Hz (-0.02 %, best with dev 1 %) would need a block of only 32832 frames: -b 1000.00Hz -f 32768
+``` The report then shows a `tone:` line, as `tda-ctrl status` does:
+`tone: 1000.5 Hz: 667 cycle(s) per block`.
+
+With `-f`, `-b` gives the signal period and `tda` picks the block: the
+smallest whole number of periods that is at least the FFT size. Analysing
+the averaged block with that FFT then shows residual noise as a smooth floor
+rather than as lines (see the plugin guide, "The averaged output in a
+spectrum"). `-b 96 -f 32ki` gives 342 periods = 32832 frames.
 
 The file type comes from `-t`, else from the WAV header, else from the file
 extension. If none of these gives a type, f8 is assumed.
@@ -133,7 +159,7 @@ tda -b 997 capture.s16 average.f64
  -- tda (time-domain averaging) V1.0 --
  input:  in.s16: raw s16, 1 ch, 42994 frames
  output: out.wav: WAV s16, 1 ch, 48000 Hz, 997 frames (0.02 s)
- block size 997 frames, 3 block(s) skipped, 40 averaged, 123 trailing frame(s) ignored
+ block size 997 frames (20.77 ms, 48.144433299899696 Hz), 3 block(s) skipped, 40 averaged, 123 trailing frame(s) ignored
  exact integer summation, single rounding to the output encoding
  averages: 40 -> noise reduction for uncorrelated noise: 16.02 dB (amplitude factor 1/6.32)
  estimate, levels RMS dBFS:  input noise  ->  residual noise    signal    SNR in -> out

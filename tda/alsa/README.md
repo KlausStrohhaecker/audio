@@ -212,7 +212,7 @@ averaging. PipeWire has to release the card first:
    ```
    tda 'default': averaging
      stream:    capture, S24_3LE, 2 ch, 48000 Hz
-     settings:  block 65536 frames (1.365 s), skip 2 block(s), started
+     settings:  block 65536 frames (1365 ms, 0.732421875 Hz), skip 2 block(s), started
      progress:  37 block(s) averaged, 2 skipped, 0 held, position 12345 / 65536
      output:    the average
      updating:  yes
@@ -251,11 +251,22 @@ to every `tda-ctrl` command.
   frames have passed for 300 ms.
 - **stream**: direction, sample format, channels and rate of the current (or
   last) stream.
-- **settings**: the block size and skip for the next `start` or `reset`,
+- **settings**: the block size and skip for the next `start` or `reset`
+  (the block size also as a duration and as the frequency at which the block
+  repeats: the spacing of the lines in a spectrum of the averaged output.
+  The frequency is printed with full precision, to paste into a signal
+  generator such as REW's: a test tone at that frequency, or a whole
+  multiple of it, repeats exactly every block),
   whether averaging is started, and whether bypass or hold is on. **in use**
   appears when the skip differs from the one the running averaging uses: a
   new skip takes effect with `start` or `reset`. A new block size restarts a
   started averaging at once.
+- **tone**: only when the block size was given as a frequency
+  (`set-blocksize 1000.20Hz`): the tone to set in the generator, with the
+  frequency it was picked for if that differs and the `dev` band searched, and how many of its cycles the
+  block holds. A **hint** line may follow it, naming a nearby tone with a
+  shorter block. If the stream now runs at another sample rate than the one
+  the block was computed for, it says so: set the block size again.
 - **progress**: blocks averaged, skipped and not averaged because of hold
   ("held"), and the position in the current block.
 - **output**: the average, or the input (bypass, or no complete block yet).
@@ -382,6 +393,11 @@ pactl set-card-profile alsa_card.usb-RME_ADI-2_Pro__57924248__328AB5BA45481C8-00
    tda-ctrl -n rme stop
    ```
 
+For REW's spectrum (RTA), pick the block size as described in
+[The averaged output in a spectrum](#the-averaged-output-in-a-spectrum):
+a whole number of signal periods, and at least the FFT length;
+`set-blocksize <period> fft <FFT size>` picks it.
+
 Whenever REW restarts its capture stream, for example when you stop and start
 the RTA or a measurement, the averaging also restarts from block 1.
 
@@ -393,7 +409,7 @@ tda-ctrl [-n <name>] <command> [<command> ...]
 
 | Command | Meaning |
 |---|---|
-| `set-blocksize <frames>` | block size for the next start: the period of the signal in frames. Multipliers: `ki`/`Ki`, `Mi`, `Gi` (2^10, 2^20, 2^30) and `k`/`K`, `M`, `G` (10^3, 10^6, 10^9), e.g. `64ki` = 65536, `48k` = 48000; a fraction is allowed if the result is whole (`1.5Mi`). With the suffix `ms` or `s`, a time, converted at the rate of the last stream (e.g. `set-blocksize 100ms`). If averaging is started and the size differs from the current one, the averaging restarts from block 1 with the new size, as with `reset` |
+| `set-blocksize <frames> [fft <size>]`, `set-blocksize <f>Hz [dev <band>] [fft <size>]` | block size for the next start: the period of the signal in frames. Multipliers: `ki`/`Ki`, `Mi`, `Gi` (2^10, 2^20, 2^30) and `k`/`K`, `M`, `G` (10^3, 10^6, 10^9), e.g. `64ki` = 65536, `48k` = 48000; a fraction is allowed if the result is whole (`1.5Mi`). With the suffix `ms` or `s`, a time, converted at the rate of the last stream (e.g. `set-blocksize 100ms`). With the suffix `Hz`, a test-tone frequency: within ±1 % (or `dev <band>`: a percentage, or a frequency such as `0.5Hz`; `dev 0` = exactly as given), the frequency with as many decimals whose block is shortest (with `fft`: closest to the FFT size) is picked and printed, to be set in the generator; see [Tone frequencies](#tone-frequencies-with-few-decimals). With `fft <size>`, `<frames>` is the signal period, and the block becomes the smallest whole number of periods covering an FFT of `<size>`, e.g. `set-blocksize 96 fft 32ki` = 32832 (342 periods). If averaging is started and the size differs from the current one, the averaging restarts from block 1 with the new size, as with `reset` |
 | `set-skip <blocks>` | initial blocks to discard at the next start (default 0) |
 | `start` | start averaging with the current settings. If it is already running, it starts over from block 1 |
 | `stop` | stop averaging; the input passes through again |
@@ -422,6 +438,146 @@ tda-ctrl -n rme hold off
 The settings, whether averaging is started, and bypass and hold are kept in
 `/dev/shm` until reboot. A stream opened while averaging is started averages from its first
 frame. After a reboot, everything starts at zero: no block size, stopped.
+
+## The averaged output in a spectrum
+
+The output of the plugin is the averaged block, played over and over, so it
+repeats exactly every block. A signal that repeats every *B* samples only has
+energy at multiples of *fs* / *B*. In a spectrum analyzer (REW's RTA, for
+example) the averaged output therefore shows **lines spaced fs / B apart**,
+with an extremely low floor in between, instead of a smooth noise floor.
+
+The noise left after averaging causes most of these lines. It is frozen into
+the averaged block and repeats with it. Its total power is what the status
+shows as "residual noise", but instead of spreading over every FFT bin it
+piles up on the *B* / 2 frequencies a *B*-sample block can contain.
+
+Example: a 1 kHz sine at 96 kHz (one period = 96 samples) with a block of 192
+samples. The lines are 96000 / 192 = 500 Hz apart, at 500 Hz, 1.5 kHz, 2 kHz,
+2.5 kHz and so on, up to 48 kHz:
+
+- **Lines that are not multiples of the signal frequency** (500 Hz, 1.5 kHz,
+  2.5 kHz, …) cannot come from the signal. They are purely residual noise,
+  which makes them a handy reference level.
+- **Lines at multiples of the signal frequency** (2 kHz, 3 kHz, …) are where
+  harmonic distortion appears. There, residual noise and distortion add up and
+  can't be told apart. A harmonic is only visible where it rises above the
+  residual-noise lines next to it.
+- **The level of each line** is roughly the residual noise power divided by
+  *B* / 2. For example, −162 dBFS residual over 96 lines is about −182 dBFS
+  per line, about −139 dBc relative to a −43 dBFS RMS sine.
+
+The block size hardly changes how low the lines get after a given time. A
+larger block collects fewer averages in the same time, so more residual noise
+is left, but spreads it over proportionally more lines. Small blocks give no
+better result, only a spikier-looking spectrum.
+
+**For spectrum measurements**, choose a block that is
+
+- a whole number of signal periods, exactly. Otherwise the signal itself
+  averages away, see [Things to know](#things-to-know); and
+- at least as long as the analyzer's FFT. The lines are then at most one FFT
+  bin apart, and the residual noise looks like an ordinary noise floor, with
+  harmonics standing out as separate peaks.
+
+`set-blocksize` picks such a block for you when you give the period and
+the FFT size:
+
+```bash
+tda-ctrl -n rme set-blocksize 96 fft 32ki
+```
+
+That gives 32832 frames, 342 periods of 1 kHz at 96 kHz. Choosing by hand,
+for the 1 kHz / 96 kHz example with REW's 32k FFT, `set-blocksize 96ki` works too:
+98304 samples = 1024 periods. `32ki` does **not**: 32768 / 96 = 341.33
+periods, so the sine would cancel. The nearest whole numbers of periods are
+32736 (341) and 32832 (342) samples.
+
+### Tone frequencies with few decimals
+
+A tone repeats exactly in a block only if the block holds a whole number of
+its cycles: *f* · *B* / *fs* must be a whole number. Signal generators often
+take only a few decimals; REW's, for example, takes two. The fewer factors
+the frequency shares with the sample rate, the longer the block:
+
+| Tone at 96 kHz | Shortest block |
+|---|---|
+| 1000 Hz | 96 frames (1 cycle) |
+| 1000.20 Hz | 160000 frames (1667 cycles) |
+| 1000.37 Hz | 9600000 frames = 100 s (100037 cycles) |
+
+Give the frequency with the suffix `Hz`, with as many decimals as the
+generator takes. `tda-ctrl` then looks at every frequency with that many
+decimals within ±1 % (or the band given with `dev`) and picks the one whose
+block is shortest; with `fft`, whose block of whole periods is closest to
+the FFT size. Ties go to the frequency nearest the one you gave. It prints
+the frequency to set in the generator:
+
+```bash
+tda-ctrl -n rme set-blocksize 1000.20Hz fft 32ki
+```
+
+```
+1000.20 Hz would need a block of 160000 frames; in 990.20 .. 1010.20 Hz, 1000.00 Hz (-0.02 %) gives the shortest block
+>>> set the generator to 1000.00 Hz
+1000.00 Hz at 96000 Hz repeats exactly every 96 frames (1 cycle(s))
+342 period(s) of 96 frames (1 ms, 1000 Hz) cover the FFT of 32768
+block size 32832 frames (342 ms, 2.9239766081871346 Hz)
+```
+
+The band:
+
+| `dev` | Band |
+|---|---|
+| (none) | ±1 % |
+| `dev 0.5` or `dev 0.5%` | ±0.5 % |
+| `dev 0.5Hz` | ±0.5 Hz |
+| `dev 0` | exactly the frequency given |
+
+If the frequency is kept as given (with `dev 0`, or a band too narrow to
+find a better one), `set-blocksize` still names the best tone within ±1 %
+as a hint, with the command for it:
+
+```
+1000.20 Hz, as given (dev 0)
+1000.20 Hz at 96000 Hz repeats exactly every 160000 frames (1667 cycle(s))
+1 period(s) of 160000 frames (1667 ms, 0.6 Hz) cover the FFT of 32768
+hint: 1000.00 Hz (-0.02 %, best with dev 1 %) would need a block of only 32832 frames: set-blocksize 1000.00Hz fft 32768
+block size 160000 frames (1667 ms, 0.6 Hz)
+```
+
+More decimals give more choice: `1234.56Hz fft 64ki` picks 1239.04 Hz
+(121 cycles in 9375 frames, 7 of them = 65625 frames), and
+`1000.00001Hz fft 32ki` finds 996.09375 Hz, whose block is exactly 32768.
+A band with more than 5 million candidate frequencies is refused: narrow it
+or use fewer decimals.
+
+`tda-ctrl status` then shows the tone to set in the generator, with the
+decimals you gave, in its own line; also the frequency it was picked for, if
+that differs:
+
+```
+  tone:      1000.00 Hz (picked for 1000.20 Hz with dev 1 %, -0.02 %): 342 cycle(s) per block (342 x 1 cycle(s) in 96 frames)
+```
+
+If the frequency you gave was already the best in the band, it says so,
+with the band: `tone:      1000.20 Hz (best with dev 0.1 Hz): 1667 cycle(s) per block`.
+With `dev 0`, no band is shown. When the frequency was kept as given and a tone
+within ±1 % would need a shorter block, a `hint:` line follows, as in the
+`set-blocksize` output:
+
+```
+  tone:      1000.20 Hz: 1667 cycle(s) per block
+  hint:      1000.00 Hz (-0.02 %, best with dev 1 %) would need a block of only 32832 frames: set-blocksize 1000.00Hz fft 32768
+```
+
+A block of more than 64 MB of memory gets a note (100 s at 96 kHz is about
+600 MB for 2 channels). If the generator can produce FFT-bin frequencies
+(*fs* · *k* / *N*) exactly, `set-blocksize <N>` with the FFT length *N* fits
+them all.
+
+The rate is that of the last stream: run the stream once before giving a
+frequency, and set it again after changing the sample rate.
 
 ## Things to know
 

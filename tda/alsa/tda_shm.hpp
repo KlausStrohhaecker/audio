@@ -81,6 +81,19 @@ namespace tda::shm
     std::atomic<std::uint64_t> activeBlockSize, activeSkip, blocks, skipped, position, pausedBlocks;
     std::atomic<double>        inputNoise[kMaxChannels], residualNoise[kMaxChannels], signal[kMaxChannels];
 
+    // added at the end, compatible with version 2 (a block of the older size is grown, zero-filled):
+    // the test tone the block size was derived from (tda-ctrl set-blocksize <f>Hz), for the status only.
+    // tonePeriod == 0: none. Written by tda-ctrl, tonePeriod last.
+    std::atomic<std::uint64_t> tonePeriod, toneCycles;  // the shortest block in which it repeats, and its cycles
+    std::atomic<std::uint32_t> toneRate;                // the sample rate: f = toneCycles * toneRate / tonePeriod
+    // added later, also compatible: the tone as picked and as asked for, m / 10^toneDecimals Hz (toneUsed 0: not stored)
+    std::atomic<std::uint64_t> toneUsed, toneAsked;
+    std::atomic<std::uint32_t> toneDecimals;
+    // the band searched (set-blocksize ... dev): devValue / 10^devDecimals, in % or (devHz) in Hz
+    std::atomic<std::uint64_t> devValue;
+    std::atomic<std::uint32_t> devDecimals, devHz;
+    std::atomic<std::uint64_t> toneFft;  // the FFT size given with the tone (0: none)
+
     void writeStatus(Status const &s) noexcept  // single writer: the plugin
     {
       std::uint32_t const seq = statusSeq.load(std::memory_order_relaxed);

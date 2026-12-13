@@ -43,7 +43,16 @@ namespace
         "\n"
         " Options:\n"
         "  -b <n>     block size in frames, > 0 (required). Multipliers: ki Mi Gi (2^10 2^20 2^30)\n"
-        "             and k M G (10^3 10^6 10^9), e.g. 64ki = 65536, 48k = 48000, 1.5Mi = 1572864\n"
+        "             and k M G (10^3 10^6 10^9), e.g. 64ki = 65536, 48k = 48000, 1.5Mi = 1572864.\n"
+        "             Suffix Hz: the shortest block in which a tone of that frequency repeats\n"
+        "             exactly at the sample rate, e.g. 1000.37Hz (or 1kHz); combine with -f\n"
+        "  -d <band>  with -b <f>Hz: the band for the hint naming a nearby tone with a shorter\n"
+        "             block, for the next recording: a percentage (default 1; e.g. 0.5, 2%)\n"
+        "             or a frequency (e.g. 0.5Hz); 0 turns the hint off. The average always\n"
+        "             uses <f> itself\n"
+        "  -f <n>     FFT size: -b gives the signal period, and the block becomes the smallest whole\n"
+        "             number of periods covering an FFT of <n> (best for spectrum analysis),\n"
+        "             e.g. -b 96 -f 32ki gives 32832\n"
         "  -k <n>     number of initial blocks to skip (default 0)\n"
         "  -q         quiet operation\n"
         "  -e <enc>   sample encoding of WAV output: u8 s16 s24 s32 f32 f64\n"
@@ -78,10 +87,17 @@ namespace
 
   struct Options
   {
-    bool                           verbose    = true;
-    std::uint64_t                  blockSize  = 0;
-    std::uint64_t                  skip       = 0;
-    std::uint32_t                  sampleRate = 0;  // 0: from input
+    bool                           verbose   = true;
+    std::uint64_t                  blockSize = 0;
+    std::uint64_t                  skip      = 0;
+    std::uint64_t                  fftSize   = 0;                 // > 0: -b is the period, rounded up to cover this FFT
+    std::uint64_t                  period    = 0;                 // -b as given
+    std::string                    tone;                          // -b <f>Hz: the frequency (without "Hz"), resolved at the sample rate
+    std::string                    blockInfo;                     // how the block size was derived, for the report
+    std::string                    toneInfo;                      // -b <f>Hz: the tone line of the report
+    tda::Deviation                 hintBand { { 1, 0 }, false };  // -d: the band for the tone hint (default 1 %)
+    bool                           hintBandSet = false;
+    std::uint32_t                  sampleRate  = 0;  // 0: from input
     std::optional<audio::Encoding> wavEncoding;
     FileArg                        input, output;
   };
@@ -121,8 +137,18 @@ namespace
         opt.verbose = false;
       else if (arg == "-b")
       {
-        std::string_view const v = valueOf();
-        auto const             b = tda::parseCount(v);
+        std::string_view v = valueOf();
+        if (v.ends_with("Hz"))
+        {
+          v.remove_suffix(2);
+          if (!tda::blockForTone(v, 48000))
+            throw UsageError(std::format("Invalid frequency '{}Hz' (e.g. 1000Hz, 1000.37Hz, 1.5kHz)", v));
+          opt.tone      = v;
+          opt.blockSize = 1;  // resolved in run()
+          continue;
+        }
+        opt.tone.clear();
+        auto const b = tda::parseCount(v);
         if (!b)
           throw UsageError(std::format("Invalid block size '{}' (a whole number of frames, e.g. 65536, 64ki, 48k)", v));
         opt.blockSize = *b;
@@ -130,6 +156,23 @@ namespace
           throw UsageError("Block size must be > 0");
         if (opt.blockSize > std::numeric_limits<std::size_t>::max())
           throw UsageError(std::format("Block size {} is too large for this system", opt.blockSize));
+      }
+      else if (arg == "-d")
+      {
+        std::string_view const v = valueOf();
+        auto const             d = tda::parseDeviation(v);
+        if (!d)
+          throw UsageError(std::format("Invalid band '{}' (a percentage, e.g. 1 or 0.5%, or a frequency, e.g. 0.5Hz)", v));
+        opt.hintBand    = *d;
+        opt.hintBandSet = true;
+      }
+      else if (arg == "-f")
+      {
+        std::string_view const v = valueOf();
+        auto const             f = tda::parseCount(v);
+        if (!f || *f == 0)
+          throw UsageError(std::format("Invalid FFT size '{}'", v));
+        opt.fftSize = *f;
       }
       else if (arg == "-k")
         opt.skip = parseNumber<std::uint64_t>(valueOf(), "number of skipped blocks");
@@ -162,6 +205,8 @@ namespace
       throw UsageError("Wrong number of arguments!");
     if (opt.blockSize == 0)
       throw UsageError("The block size (-b) is required");
+    if (opt.hintBandSet && opt.tone.empty())
+      throw UsageError("-d needs the block size as a frequency, e.g. -b 1000.20Hz -d 0.5");
     return opt;
   }
 
@@ -252,11 +297,57 @@ namespace
     }
   }
 
-  void run(Options const &opt)
+  // the block size from -b (frames or a tone frequency) and -f, at the sample rate
+  void resolveBlock(Options &opt, std::uint32_t rate)
   {
-    auto const    start = std::chrono::steady_clock::now();
-    audio::Reader in(opt.input.path, opt.input.type);
-    auto const   &f = in.format();
+    opt.period = opt.blockSize;
+    if (!opt.tone.empty())
+    {
+      auto const t = tda::blockForTone(opt.tone, rate);
+      if (!t)
+        throw Error(std::format("A tone of {} Hz needs too long a block at {} Hz", opt.tone, rate));
+      opt.period    = t->frames;
+      opt.blockInfo = std::format(" block size from -b: {} Hz at {} Hz repeats exactly every {} frames ({} cycle(s))\n", opt.tone, rate,
+                                  t->frames, t->cycles);
+    }
+    opt.blockSize = opt.period;
+    if (opt.fftSize)
+    {
+      auto const block = tda::blockForFft(opt.period, opt.fftSize);
+      if (!block)
+        throw Error("Block size too large");
+      opt.blockSize = *block;
+      opt.blockInfo += std::format(" block size from -f: {} period(s) of {} frames{}, covering the FFT of {}\n", opt.blockSize / opt.period,
+                                   opt.period, tda::periodText(opt.period, rate), opt.fftSize);
+    }
+    if (opt.blockSize > std::numeric_limits<std::size_t>::max())
+      throw Error(std::format("Block size {} is too large for this system", opt.blockSize));
+    if (!opt.tone.empty())  // as in tda-ctrl status
+    {
+      auto const          given = *tda::parseDecimal(opt.tone);
+      auto const          t     = *tda::blockForTone(given, rate);
+      std::uint64_t const n     = opt.blockSize / t.frames;
+      opt.toneInfo              = std::format(" tone: {} Hz: {} cycle(s) per block{}\n", tda::decimalText(given), n * t.cycles,
+                                 n == 1 ? std::string() : std::format(" ({} x {} cycle(s) in {} frames)", n, t.cycles, t.frames));
+      // the recording holds this tone, so it is used as it is; for the next recording, name the tone
+      // tda-ctrl set-blocksize would pick (within the -d band, default +-1 %, same decimals)
+      if (auto const c = tda::chooseTone(given, rate, opt.hintBand, opt.fftSize); c && c->f.m != given.m && c->block < opt.blockSize)
+        opt.toneInfo += std::format(" hint: for the next recording, {} Hz ({:+.3g} %, best with dev {}{}) would need a block of only {} frames: -b {}Hz{}\n",
+                                    tda::decimalText(c->f),
+                                    (static_cast<double>(c->f.m) - static_cast<double>(given.m)) / static_cast<double>(given.m) * 100,
+                                    tda::decimalText(opt.hintBand.value), opt.hintBand.hz ? " Hz" : " %", c->block, tda::decimalText(c->f),
+                                    opt.fftSize ? std::format(" -f {}", opt.fftSize) : std::string());
+    }
+  }
+
+  void run(Options opt)
+  {
+    auto const          start = std::chrono::steady_clock::now();
+    audio::Reader       in(opt.input.path, opt.input.type);
+    auto const         &f    = in.format();
+    std::uint32_t const rate = opt.sampleRate ? opt.sampleRate : f.sampleRate ? f.sampleRate
+                                                                              : 48000;
+    resolveBlock(opt, rate);
 
     std::error_code ec;
     if (std::filesystem::equivalent(opt.input.path, opt.output.path, ec))
@@ -268,8 +359,6 @@ namespace
                               available, opt.blockSize, opt.skip));
     std::uint64_t const blocks = available - opt.skip;
 
-    std::uint32_t const   rate    = opt.sampleRate ? opt.sampleRate : f.sampleRate ? f.sampleRate
-                                                                                   : 48000;
     audio::FileType const outType = outputType(opt, f.type.encoding);
     bool const            exact   = !audio::isFloat(f.type.encoding);
 
@@ -278,8 +367,10 @@ namespace
       print(stdout, " input:  {}: {}\n", opt.input.path.string(), f.describe());
       print(stdout, " output: {}: {}\n", opt.output.path.string(),
             audio::Format { outType, f.channels, outType.container == audio::Container::Wav ? rate : 0, opt.blockSize }.describe());
-      print(stdout, " block size {} frames, {} block(s) skipped, {} averaged, {} trailing frame(s) ignored\n", opt.blockSize, opt.skip,
-            blocks, f.frames - available * opt.blockSize);
+      print(stdout, "{}", opt.blockInfo);
+      print(stdout, " block size {} frames{}, {} block(s) skipped, {} averaged, {} trailing frame(s) ignored\n", opt.blockSize,
+            tda::periodText(opt.blockSize, rate), opt.skip, blocks, f.frames - available * opt.blockSize);
+      print(stdout, "{}", opt.toneInfo);
       print(stdout, " {}\n", exact ? "exact integer summation, single rounding to the output encoding" : "float input: compensated summation");
     }
 

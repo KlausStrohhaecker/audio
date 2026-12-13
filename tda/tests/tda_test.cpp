@@ -354,6 +354,62 @@ namespace
       check(tda::parseCount(c.text) == c.value, std::format("parseCount(\"{}\")", c.text));
   }
 
+  void testBlockForFft()
+  {
+    check(tda::blockForFft(96, 32768) == 32832, "96 for FFT 32k: 342 periods");
+    check(tda::blockForFft(96, 98304) == 98304, "96 for FFT 96k: exact");
+    check(tda::blockForFft(48000, 32768) == 48000, "period longer than the FFT: one period");
+    check(tda::blockForFft(1000, 0) == 1000, "FFT 0: one period");
+    check(tda::blockForFft(1, 65536) == 65536, "period 1");
+    check(tda::blockForFft(3, UINT64_MAX) == UINT64_MAX, "largest exact multiple");
+    check(tda::blockForFft(2, UINT64_MAX) == std::nullopt, "overflow");
+  }
+
+  void testBlockForTone()
+  {
+    auto const is = [](std::string_view f, std::uint32_t rate, std::uint64_t frames, std::uint64_t cycles)
+    {
+      auto const b = tda::blockForTone(f, rate);
+      check(b && b->frames == frames && b->cycles == cycles, std::format("blockForTone({}, {})", f, rate));
+    };
+    is("1000", 96000, 96, 1);
+    is("1k", 96000, 96, 1);
+    is("1000.00", 96000, 96, 1);
+    is("1000.5", 96000, 64000, 667);        // 2001/2 Hz: 96000*2/2001 reduced by gcd 3
+    is("1000.37", 96000, 9600000, 100037);  // coprime: 100 s
+    is("997", 48000, 48000, 997);
+    is("440", 44100, 2205, 22);
+    is("2.93", 96000, 9600000, 293);
+    check(!tda::blockForTone("0", 48000), "0 Hz");
+    check(!tda::blockForTone("", 48000), "empty");
+    check(!tda::blockForTone("1e3", 48000), "exponent");
+    check(!tda::blockForTone("1000", 0), "rate 0");
+  }
+
+  void testChooseTone()
+  {
+    auto const choose = [](std::string_view f, std::uint32_t rate, std::string_view dev, std::uint64_t fft)
+    { return tda::chooseTone(*tda::parseDecimal(f), rate, *tda::parseDeviation(dev), fft); };
+    auto const is = [&](std::string_view f, std::uint32_t rate, std::string_view dev, std::uint64_t fft, std::string_view used,
+                        std::uint64_t block)
+    {
+      auto const c = choose(f, rate, dev, fft);
+      check(c && tda::decimalText(c->f) == used && c->block == block,
+            std::format("chooseTone({}, {}, {}, {}): {} {}", f, rate, dev, fft, c ? tda::decimalText(c->f) : "-", c ? c->block : 0));
+    };
+    is("1000.20", 96000, "1", 32768, "1000.00", 32832);  // keeps 2 decimals
+    is("1000.20", 96000, "1", 0, "1000.00", 96);
+    is("1000.20", 96000, "0", 32768, "1000.20", 160000);  // no deviation: as given
+    is("1000.20", 96000, "0.1Hz", 0, "1000.20", 160000);  // 1000.10 .. 1000.30: nothing shorter
+    is("1000.20", 96000, "0.5Hz", 0, "1000.00", 96);
+    is("1000.5", 96000, "0", 32768, "1000.5", 64000);
+    is("997.5", 48000, "1", 16384, "1000.0", 16416);
+    is("1.0002k", 96000, "0", 0, "1000.2", 160000);
+    check(tda::decimalText({ 5, 3 }) == "0.005" && tda::decimalText({ 100020, 2 }) == "1000.20", "decimalText");
+    check(!choose("1000", 96000, "50", 0) || choose("1000", 96000, "50", 0)->f.m < 48000 * 1, "below Nyquist");
+    check(!choose("1000.000000", 96000, "10", 0), "too many candidates");
+  }
+
   void testErrors()
   {
     check(throws([]
@@ -416,6 +472,9 @@ int main()
   testNoiseTotals(rng);
   testPause(rng);
   testParseCount();
+  testBlockForFft();
+  testBlockForTone();
+  testChooseTone();
   testErrors();
   if (failures == 0)
     std::printf("all tests passed\n");

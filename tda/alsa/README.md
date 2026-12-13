@@ -533,7 +533,35 @@ Reading and smoothing it:
   the bins of a 32ki FFT. The floor stays as rough.
 - **A longer block** shows the analyzer more independent noise, so its
   averages smooth more. But in the same measuring time it gets fewer
-  averages, and the floor is higher by the same factor: a trade, not a gain.
+  averages, and the floor is higher by the same factor. See below.
+
+#### Finding low-level harmonics: block length or measuring time?
+
+A harmonic stands out once it is above the highest noise peaks near it, not
+just above the mean floor. Two things set those peaks: the mean floor per
+FFT bin, which for the same number of averages does not depend on the block
+length, and how far the peaks stick out above it, which a longer block
+reduces. Simulated with the analyzer settings above; "noise peaks" is the
+level that only 0.1 % of the bins exceed, the level a harmonic must beat:
+
+| Block | Measuring time | Averages | Noise peaks |
+|---|---|---|---|
+| = FFT length | T | 1000 | 0 dB (reference) |
+| 8 × FFT length | T | 125 | +4.3 dB |
+| 8 × FFT length | 8 T | 1000 | −4.8 dB |
+| = FFT length | 8 T | 8000 | −8.9 dB |
+
+- With the same number of averages, a longer block helps (−4.8 dB), but it
+  takes 8 times as long.
+- The same 8 times the measuring time spent on more averages of a block
+  equal to the FFT length helps more (−8.9 dB).
+- In the same measuring time, a longer block is worse (+4.3 dB).
+
+So for harmonics: a block equal to the FFT length, and a longer measurement.
+Read the spectrum unsmoothed. A harmonic is a single line clearly above the
+band of noise around it. Smoothing averages it with its neighbouring bins and
+lowers it, by around 10 dB at 1/48 octave and a few kHz. Use smoothing to
+read the floor, not the harmonics.
 
 ### Tone frequencies with few decimals
 

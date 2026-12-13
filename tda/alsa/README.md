@@ -493,6 +493,48 @@ for the 1 kHz / 96 kHz example with REW's 32k FFT, `set-blocksize 96ki` works to
 periods, so the sine would cancel. The nearest whole numbers of periods are
 32736 (341) and 32832 (342) samples.
 
+### Why the noise floor looks rough
+
+With the averaged output, the noise floor in an analyzer such as REW looks
+much rougher than without averaging, even with many analyzer averages: the
+bins scatter by ±10 dB and more, with deep dips. That is expected.
+
+Normally each FFT the analyzer takes sees new noise, and averaging, say, 32
+of them pulls every bin towards its mean: a smooth floor. The averaged
+output instead repeats one block, and the residual noise in it is frozen:
+the analyzer looks at the same noise again and again. With a 64ki block and
+a 32ki FFT at 75 % overlap, the FFTs start at only 8 different points of the
+block, all overlapping the same frozen noise. The analyzer's averages are
+then only a few looks at one noise pattern, and a single noise spectrum
+scatters by about ±5–6 dB per bin (it follows an exponential distribution).
+
+A simulation of that case (rectangular window, 75 % overlap, 32 averages, a
+64ki block averaged 1000 times):
+
+| | Spread per bin (std) | 1 %..99 % range |
+|---|---|---|
+| Input noise, 32 averages | 1.3 dB | 6 dB |
+| Averaged output, 32 averages | 2.6 dB | 12 dB |
+| Averaged output, single FFT | 5.6 dB | 27 dB |
+
+The mean level is 30.0 dB lower, 10 · log10(1000), as expected.
+
+Reading and smoothing it:
+
+- **Read the middle of the band**, not its peaks or dips. Its mean is the
+  residual noise floor; the **residual noise** in `tda-ctrl status` gives
+  the same as one number. Harmonics are lines that stand clear of the band.
+- **Smooth in the analyzer**, e.g. 1/24 or 1/48 octave in REW. Smoothing
+  averages neighbouring bins, which works on frozen noise. More analyzer
+  averages do not help.
+- **A block equal to the FFT length** (`32ki` for a 32ki FFT) makes every FFT
+  see exactly one block: each FFT line is one bin, without the leakage a
+  rectangular window gives when half the lines of a 64ki block fall between
+  the bins of a 32ki FFT. The floor stays as rough.
+- **A longer block** shows the analyzer more independent noise, so its
+  averages smooth more. But in the same measuring time it gets fewer
+  averages, and the floor is higher by the same factor: a trade, not a gain.
+
 ### Tone frequencies with few decimals
 
 A tone repeats exactly in a block only if the block holds a whole number of
